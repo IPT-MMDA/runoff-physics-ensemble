@@ -218,8 +218,8 @@ class RegionalExperimentConfig:
             raise ValueError("each date range must start on or before it ends")
         if not (ranges[0].end < ranges[1].start and ranges[1].end < ranges[2].start):  # type: ignore[operator]
             raise ValueError("train, validation, and test ranges must be ordered and non-overlapping")
-        if self.model.complex_expert not in {"mlp", "pinnmamba", "lstm"}:
-            raise ValueError("complex_expert must be mlp, pinnmamba, or lstm")
+        if self.model.complex_expert not in {"mlp", "pinnmamba", "mamba", "lstm"}:
+            raise ValueError("complex_expert must be mlp, pinnmamba, mamba, or lstm")
         if self.model.simple_expert not in {"rbf", "fourier"}:
             raise ValueError("simple_expert must be 'rbf' or 'fourier'")
         if self.strategy.approach not in TRAINING_APPROACHES:

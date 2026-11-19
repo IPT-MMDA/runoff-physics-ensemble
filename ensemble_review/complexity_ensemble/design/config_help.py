@@ -34,7 +34,7 @@ _CONFIG_HELP = {
     ),
     "complex_expert": (
         "Complex expert",
-        "Mamba processes the input history as a sequence. MLP uses a feed-forward "
+        "PINNMamba uses wave activations. Classical Mamba uses causal depthwise convolution and SiLU gating. Both process the input history as a sequence. MLP uses a feed-forward "
         "network on the flattened history. Both predict daily discharge and can "
         "use basin attributes.",
     ),

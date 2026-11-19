@@ -11,17 +11,117 @@ class Node {
   replaceChildren(...children) { this.children = children; this.value = children[0]?.value || ''; }
   append(...children) { this.children.push(...children); }
 }
-function fixture(api = async () => ({ items: [] })) {
+function fixture(api = async () => ({ items: [] }), policy = null) {
   const nodes = new Map();
   globalThis.document = {
     querySelector(selector) { if (!nodes.has(selector)) nodes.set(selector, new Node()); return nodes.get(selector); },
     createElement() { return new Node(); },
   };
   const view = new KanCaseStudyView(api, async () => {}, () => {}, () => {});
-  view.defaults = { source_basins: [], validation_basins: [], target_basins: [], observation_budgets: [3, 6], seeds: [0], teacher_epochs: 2, train_start: '2001-01-01', device: 'auto', selected_models: ['kan_pure', 'kan_tuned'] };
+  view.defaults = { source_basins: [], validation_basins: [], target_basins: [], observation_budgets: [3, 6], seeds: [0], teacher_epochs: 2, train_start: '2001-01-01', device: 'auto', selected_models: ['kan_pure', 'kan_tuned'], feature_isolation: false, diversion_enabled: false };
+  if (policy) view.defaults.observation_policy = policy;
   view.buildFields();
   return { view, node: id => view.fields.get(id) || document.querySelector(`#kan-${id}`) };
 }
+
+function presetFixture() {
+  const f = fixture();
+  f.node('dataset').value = 'ch'; f.view.basinsDataset = 'ch';
+  f.view.cohortPresets = [1, 2, 3].map(i => ({ id: `set_${i}`, name: `Set ${i}`,
+    source_basins: [`s${i}`], validation_basins: [`v${i}`], target_basins: [`t${i}`] }));
+  for (const role of f.view.cohorts.keys()) f.view.cohorts.set(role, new Set(f.view.cohortPresets[0][role]));
+  f.view.basins = ['s1', 'v1', 't1', 's2', 'v2', 't2', 's3', 'v3', 't3', 'manual']
+    .map(basin_id => ({ basin_id, name: basin_id, eligible: true }));
+  f.view.buildCohortPresets(); f.view.renderCohorts();
+  return f;
+}
+
+test('three basin-set checkboxes combine and remove role selections while retaining manual extras', async () => {
+  const { view, node } = presetFixture();
+  node('device').value = 'cpu'; node('diversion_enabled').checked = true;
+  assert.equal(view.presetCheckboxes.size, 3);
+  assert.equal(view.presetCheckboxes.get('set_1').checked, true);
+  assert.equal(view.presetCheckboxes.get('set_2').checked, false);
+  view.cohorts.get('source_basins').add('manual');
+  const second = view.presetCheckboxes.get('set_2'); second.checked = true;
+  await second.listeners.change();
+  assert.deepEqual(view.request().config.source_basins, ['s1', 'manual', 's2']);
+  assert.deepEqual(view.request().config.validation_basins, ['v1', 'v2']);
+  assert.deepEqual(view.request().config.target_basins, ['t1', 't2']);
+  assert.equal(view.presetCheckboxes.get('set_1').checked, true);
+  assert.equal(second.checked, true);
+  const first = view.presetCheckboxes.get('set_1'); first.checked = false;
+  await first.listeners.change();
+  assert.deepEqual(view.request().config.source_basins, ['manual', 's2']);
+  assert.deepEqual(view.request().config.target_basins, ['t2']);
+  assert.equal(second.checked, true);
+  assert.equal(first.checked, false);
+  assert.deepEqual(view.request().config.selected_models, ['kan_pure', 'kan_tuned']);
+  assert.equal(view.request().config.device, 'cpu');
+  assert.equal(view.request().config.diversion_enabled, true);
+});
+
+test('manual basin edits synchronize presets and applying a set corrects conflicting roles', () => {
+  const { view } = presetFixture();
+  view.cohorts.get('target_basins').delete('t1'); view.renderRoles();
+  assert.equal(view.presetCheckboxes.get('set_1').checked, false);
+  view.applyCohortPreset('set_1', true);
+  assert.equal(view.presetCheckboxes.get('set_1').checked, true);
+  view.cohorts.get('source_basins').add('t2');
+  view.applyCohortPreset('set_2', true);
+  assert.equal(view.cohorts.get('source_basins').has('t2'), false);
+  assert.equal(view.roleFor('t2'), 'target');
+  view.cohortSearchInputs.get('target_basins').value = 't3'; view.renderCohortList('target_basins');
+  assert.equal(view.presetCheckboxes.get('set_2').checked, true);
+});
+
+test('presets are disabled when gauges are unavailable or a new dataset is loading', async () => {
+  const { view, node } = presetFixture();
+  view.basins = view.basins.filter(r => r.basin_id !== 's3'); view.renderRoles();
+  assert.equal(view.presetCheckboxes.get('set_3').disabled, true);
+  assert.match(view.presetCheckboxes.get('set_3').title, /s3/);
+  const before = view.request().config;
+  assert.throws(() => view.applyCohortPreset('set_3', true), /unavailable/);
+  assert.deepEqual(view.request().config, before);
+  node('dataset').value = 'new'; view.renderRoles();
+  assert.equal(view.presetCheckboxes.get('set_1').disabled, true);
+  const rows = [{ basin_id: 's1', eligible: true }];
+  view.api = async () => ({ items: rows, total: rows.length });
+  await view.loadBasins();
+  assert.equal(view.presetCheckboxes.get('set_1').checked, false);
+  assert.equal(view.presetCheckboxes.get('set_1').disabled, true);
+});
+
+test('feature isolation is opt-in and serializes a boolean independently of model selection', () => {
+  const { view, node } = fixture();
+  node('dataset').value = 'ch'; view.basinsDataset = 'ch';
+  assert.equal(node('feature_isolation').type, 'checkbox');
+  assert.equal(node('feature_isolation').checked, false);
+  assert.equal(view.request().config.feature_isolation, false);
+  node('feature_isolation').checked = true;
+  view.models.clear();
+  assert.equal(view.request().config.feature_isolation, true);
+  assert.deepEqual(view.request().config.selected_models, []);
+});
+
+test('feature-only pipeline coverage requires source, validation and masked target labels', () => {
+  const row = { training_observations: 22, validation_observations: 5, test_observations: 15,
+    observation_policy: 'monthly_week', masked_training_observations: 6 };
+  assert.equal(splitUsage(row, 'source', [3], 3, [], true).train_used, 22);
+  assert.equal(splitUsage(row, 'validation', [3], 3, [], true).validation_used, 5);
+  assert.equal(splitUsage(row, 'target', [3], 3, [], true).train_used, 6);
+});
+
+test('diversion backbone is off by default and submits independently of feature isolation', () => {
+  const { view, node } = fixture();
+  node('dataset').value = 'ch'; view.basinsDataset = 'ch';
+  assert.equal(node('diversion_enabled').type, 'checkbox');
+  assert.equal(view.request().config.diversion_enabled, false);
+  node('diversion_enabled').checked = true;
+  assert.equal(view.request().config.diversion_enabled, true);
+  assert.equal(view.request().config.feature_isolation, false);
+  assert.deepEqual(view.request().config.selected_models, ['kan_pure', 'kan_tuned']);
+});
 
 for (const legacy of [true, false]) {
   test(`saved results ${legacy ? 'with' : 'without'} flow RMSE fields display without those columns`, async () => {
@@ -251,11 +351,11 @@ test('the case study has its own hardware selector and sends its selected device
   assert.equal(view.request().config.device, 'cpu');
 });
 
-test('all twelve comparison variants have persistent checkboxes and only checked models are submitted', () => {
+test('all fifteen comparison variants have persistent checkboxes and only checked models are submitted', () => {
   const { view, node } = fixture();
   node('dataset').value = 'ch'; view.basinsDataset = 'ch';
   const labels = node('selected_models').children.filter(n => n.children[0]?.type === 'checkbox');
-  assert.equal(labels.length, 12);
+  assert.equal(labels.length, 15);
   assert.deepEqual(view.request().config.selected_models, ['kan_pure', 'kan_tuned']);
   const source = labels.find(label => label.children[0].value === 'pinnmamba_source_target').children[0];
   source.checked = true; source.listeners.change();
@@ -266,6 +366,10 @@ test('all twelve comparison variants have persistent checkboxes and only checked
   assert.equal(complex.checked, false);
   complex.checked = true; complex.listeners.change();
   assert.deepEqual(view.request().config.selected_models, ['kan_tuned', 'pinnmamba_source_target', 'kan_complex']);
+  const mamba = labels.find(label => label.children[0].value === 'mamba_source_target').children[0];
+  assert.equal(mamba.checked, false);
+  mamba.checked = true; mamba.listeners.change();
+  assert.deepEqual(view.request().config.selected_models, ['kan_tuned', 'pinnmamba_source_target', 'kan_complex', 'mamba_source_target']);
 });
 
 test('coverage usage follows selected comparison scopes', () => {
@@ -276,4 +380,30 @@ test('coverage usage follows selected comparison scopes', () => {
   assert.match(splitUsage(row, 'validation', [30], 3, ['kan_pure']).readiness, /Ready/);
   assert.equal(splitUsage(row, 'target', [30], 3, ['kan_complex']).train_used, '30 requested (only 0 available)');
   assert.match(splitUsage(row, 'target', [30], 3, ['kan_complex']).readiness, /30/);
+});
+
+
+test('monthly masking hides legacy budgets and submits its policy', () => {
+  const { view, node } = fixture(undefined, 'monthly_week');
+  node('dataset').value = 'ch'; view.basinsDataset = 'ch';
+  assert.equal(node('observation_budgets').disabled, true);
+  assert.equal(node('legacy-budgets').hidden, true);
+  assert.equal(view.request().config.observation_policy, 'monthly_week');
+  view.coverage = { items: [] };
+  node('observation_policy').value = 'first_n';
+  node('observation_policy').listeners.change();
+  assert.equal(node('observation_budgets').disabled, false);
+  assert.equal(node('legacy-budgets').hidden, false);
+  assert.equal(view.coverage, null);
+});
+
+test('monthly coverage uses retained counts independently of legacy budgets', () => {
+  const row = { observation_policy: 'monthly_week', training_observations: 366,
+    masked_training_observations: 84, test_observations: 365 };
+  const usage = splitUsage(row, 'target', [9999], 3, ['kan_tuned']);
+  assert.equal(usage.train_used, 84);
+  assert.equal(usage.test_used, 365);
+  assert.equal(usage.readiness, 'Ready');
+  row.masked_training_observations = 2;
+  assert.match(splitUsage(row, 'target', [], 3, ['kan_tuned']).readiness, /after monthly masking/);
 });

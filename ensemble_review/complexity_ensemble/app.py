@@ -562,7 +562,7 @@ def build_app(
                 ],value="soft_routing",label="Approach")
                 config_info(gr, "approach")
             with gr.Row():
-                complex_expert=gr.Radio([("Mamba","pinnmamba"),("MLP","mlp")],value="pinnmamba",label="Complex expert")
+                complex_expert=gr.Radio([("PINNMamba","pinnmamba"),("Mamba (causal convolution)","mamba"),("MLP","mlp")],value="pinnmamba",label="Complex expert")
                 config_info(gr, "complex_expert")
             with gr.Row():
                 simple_expert=gr.Radio([("RBF","rbf"),("Fourier","fourier")],value="rbf",label="Simple expert")

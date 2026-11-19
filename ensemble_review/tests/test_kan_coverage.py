@@ -105,6 +105,8 @@ class CoverageTests(unittest.TestCase):
                 path = "/api/v1/case-studies/kan/coverage"
                 self.assertEqual(client.post(path, json=payload).status_code, 401)
                 client.headers["Authorization"] = "Bearer secret"
+                defaults = client.get("/api/v1/case-studies/kan/defaults").json()
+                self.assertEqual([p["id"] for p in defaults["cohort_presets"]], ["set_1", "set_2", "set_3"])
                 response = client.post(path, json=payload)
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(len(response.json()["items"]), 3)
@@ -122,7 +124,7 @@ class CoverageTests(unittest.TestCase):
         defaults = asdict(CaseStudyConfig())
         fields = ["source_basins", "validation_basins", "target_basins", "train_start", "train_end",
                   "validation_start", "validation_end", "test_start", "test_end",
-                  "observation_budgets", "seeds", "device", "selected_models"]
+                  "observation_budgets", "seeds", "device", "selected_models", "feature_isolation", "diversion_enabled"]
         fields.extend(k for k in defaults if k not in fields and k != "target_observation_budgets")
         values = [(",".join(map(str, defaults[k])) if k in {"seeds", "observation_budgets", "mlp_widths"} else defaults[k]) for k in fields]
         with tempfile.TemporaryDirectory() as folder:
@@ -156,6 +158,35 @@ class CoverageTests(unittest.TestCase):
                                      "Target catchments · your selection"}]
                 self.assertEqual(len(cohort_groups), 3)
                 self.assertTrue(all(isinstance(component, gr.CheckboxGroup) for component in cohort_groups))
+            finally:
+                ui.close()
+
+    def test_native_presets_apply_additively_and_reflect_manual_changes(self):
+        import gradio as gr
+        from complexity_ensemble.kan_case_study import KAN_COHORT_PRESETS, COHORT_ROLES
+        from complexity_ensemble.kan_case_study_ui import build_case_study_tab
+        available = [b for preset in KAN_COHORT_PRESETS for role in COHORT_ROLES for b in preset[role]] + ["manual"]
+        with tempfile.TemporaryDirectory() as folder:
+            with gr.Blocks() as ui:
+                build_case_study_tab(gr, self.catalog(), [(b, b) for b in available], Path(folder))
+            try:
+                preset_controls = [c for c in ui.blocks.values() if getattr(c, "label", "") in
+                                   {p["name"] for p in KAN_COHORT_PRESETS}]
+                self.assertEqual(len(preset_controls), 3)
+                self.assertEqual([c.value for c in preset_controls], [True, False, False])
+                choose_second = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "choose_set_2")
+                first = [list(KAN_COHORT_PRESETS[0][role]) for role in COHORT_ROLES]
+                first[0].append("manual")
+                combined = choose_second(True, *first)
+                self.assertEqual([len(c) for c in combined[:3]], [19, 10, 6])
+                self.assertEqual([c["value"] for c in combined[3:]], [True, True, False])
+                choose_first = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "choose_set_1")
+                remaining = choose_first(False, *combined[:3])
+                self.assertEqual(remaining[0], ["manual", *KAN_COHORT_PRESETS[1]["source_basins"]])
+                self.assertEqual([c["value"] for c in remaining[3:]], [False, True, False])
+                remaining[2].pop()
+                sync = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "sync_presets")
+                self.assertEqual([c["value"] for c in sync(*remaining[:3])], [False, False, False])
             finally:
                 ui.close()
 

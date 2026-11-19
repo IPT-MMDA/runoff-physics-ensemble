@@ -9,7 +9,7 @@ from complexity_ensemble.services import result_summary
 class RunNameTests(unittest.TestCase):
     def test_names_follow_model_and_training_approach(self):
         for model, approach in [('mlp', 'no_routing'), ('mlp', 'distillation'),
-                                ('lstm', 'no_routing'), ('pinnmamba', 'no_routing')]:
+                                ('lstm', 'no_routing'), ('pinnmamba', 'no_routing'), ('mamba', 'no_routing')]:
             config = {'model': {'complex_expert': model}, 'strategy': {'approach': approach}}
             self.assertEqual(run_display_name(config), f'{model}_{approach}')
 

@@ -54,7 +54,7 @@ function setOptions(node, values, previous = node.value) { node.replaceChildren(
 function resolve(schema) { return schema?.$ref ? state.bootstrap.schema.$defs[schema.$ref.split("/").at(-1)] : schema; }
 function schemaFor(section) { return resolve(resolve(state.bootstrap.schema.properties.config).properties[section]); }
 const choices = {
-  complex_expert: ["pinnmamba", "mlp", "lstm"], simple_expert: ["rbf", "fourier"],
+  complex_expert: ["pinnmamba", "mamba", "mlp", "lstm"], simple_expert: ["rbf", "fourier"],
   approach: ["soft_routing", "hard_routing", "distillation", "no_routing", "static_50_50", "ood_fallback", "stacking", "persistence", "seasonal_climatology"],
   device: ["cpu", "cuda", "mps", "auto"], mode: [],
   definition: ["automatic_q95", "absolute", "quantile"],

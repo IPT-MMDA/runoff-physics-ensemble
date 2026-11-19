@@ -11,6 +11,7 @@ from torch.nn import functional as F
 
 from .experts import MLPExpert, build_expert
 from .pinnmamba import PINNMamba
+from .mamba import Mamba
 from .hydrology_complexity import HydrologyComplexityEstimator, SCORE_ROUTING_METHODS
 from .routing import LearnedRouter, MorseRouter, ScoreRouter
 
@@ -74,6 +75,8 @@ def hydrology_morse_gradient(
 class HydrologyPINNMambaExpert(nn.Module):
     """Sequence adapter retaining the existing pure-PyTorch PINNMamba core."""
 
+    model_class = PINNMamba
+
     def __init__(
         self,
         feature_count: int,
@@ -90,13 +93,13 @@ class HydrologyPINNMambaExpert(nn.Module):
             nn.Sequential(nn.Linear(static_dim, static_embedding_dim), nn.Tanh())
             if static_dim else None
         )
-        self.model = PINNMamba(
+        self.model = self.model_class(
             in_dim=feature_count + (static_embedding_dim if static_dim else 0),
             out_dim=1,
             hidden_dim=hidden_dim,
             num_layers=num_layers,
             hidden_d_ff=hidden_d_ff,
-            heads=heads,
+            **({"heads": heads} if self.model_class is PINNMamba else {}),
         )
 
     def forward(self, inputs: torch.Tensor, static_inputs: torch.Tensor | None = None) -> torch.Tensor:
@@ -108,6 +111,12 @@ class HydrologyPINNMambaExpert(nn.Module):
             )
             inputs = torch.cat((inputs, context), dim=-1)
         return self.model(inputs)[:, -1]
+
+
+class HydrologyMambaExpert(HydrologyPINNMambaExpert):
+    """Classical Mamba-1 with causal convolution and regional static context."""
+
+    model_class = Mamba
 
 
 class LearnedHydrologyMorsePotential(nn.Module):
@@ -238,9 +247,11 @@ def build_hydrology_complex_expert(
         )
     if kind == "lstm":
         return HydrologyLSTMExpert(feature_count, static_dim=static_dim, **kwargs)
+    if kind == "mamba":
+        return HydrologyMambaExpert(feature_count, static_dim=static_dim, **kwargs)
     if kind == "pinnmamba":
         return HydrologyPINNMambaExpert(feature_count, static_dim=static_dim, **kwargs)
-    raise ValueError("complex_kind must be 'mlp' or 'pinnmamba'")
+    raise ValueError("complex_kind must be mlp, pinnmamba, mamba, or lstm")
 
 
 class _HydrologyModelBase(nn.Module):

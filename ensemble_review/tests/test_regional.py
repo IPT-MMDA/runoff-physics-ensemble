@@ -583,7 +583,7 @@ def test_regional_catalog_does_not_require_optional_annual_landcover(tmp_path):
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS is unavailable")
-@pytest.mark.parametrize("complex_expert", ["mlp", "pinnmamba"])
+@pytest.mark.parametrize("complex_expert", ["mlp", "pinnmamba", "mamba"])
 @pytest.mark.parametrize("approach", [
     "soft_routing", "hard_routing", "distillation", "no_routing",
     "static_50_50", "ood_fallback", "stacking",

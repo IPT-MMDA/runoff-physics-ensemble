@@ -191,8 +191,8 @@ class APITests(unittest.TestCase):
         from complexity_ensemble.regional_cli import config_from_mapping as cli_parser
         self.assertEqual(cli_parser, config_from_mapping)
 
-    def test_all_training_strategies_and_both_experts_run_through_worker(self):
-        for expert in ("mlp", "pinnmamba"):
+    def test_all_training_strategies_and_experts_run_through_worker(self):
+        for expert in ("mlp", "pinnmamba", "mamba"):
             for approach in ("soft_routing", "hard_routing", "distillation", "no_routing",
                              "static_50_50", "ood_fallback", "stacking"):
                 with self.subTest(expert=expert, approach=approach):

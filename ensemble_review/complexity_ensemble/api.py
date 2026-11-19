@@ -342,8 +342,9 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
 
     @router.get("/case-studies/kan/defaults")
     def case_study_defaults():
-        from .kan_case_study import CaseStudyConfig, COMPARISON_MODELS
-        return {"config": asdict(CaseStudyConfig()), "comparison_models": list(COMPARISON_MODELS),
+        from .kan_case_study import case_study_tab_defaults, COMPARISON_MODELS, KAN_COHORT_PRESETS
+        return {"config": case_study_tab_defaults(), "comparison_models": list(COMPARISON_MODELS),
+                "cohort_presets": KAN_COHORT_PRESETS,
                 "schema": CaseStudyRequest.model_json_schema()}
 
     @router.get("/case-studies/kan")

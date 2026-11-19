@@ -4,8 +4,9 @@ from __future__ import annotations
 from dataclasses import asdict
 import uuid
 
-from .kan_case_study import (CaseStudyConfig, COMPARISON_MODELS, StudyCancelled, config_from_dict,
+from .kan_case_study import (case_study_tab_defaults, COMPARISON_MODELS, StudyCancelled, config_from_dict,
                              prepare_data, run_case_study, save_case_study)
+from .kan_case_study import KAN_COHORT_PRESETS, COHORT_ROLES, apply_cohort_preset, cohort_preset_selected
 from .kan_coverage import coverage_inventory, planned_usage
 from .devices import DEVICE_CHOICES
 
@@ -21,25 +22,61 @@ def build_case_study_tab(gr, catalog, choices, output_dir, *, executor=None):
 Train a neural runoff relationship on source catchments, discover a symbolic
 approximation with KAN, and freeze its structure before local calibration.
 Choose three **disjoint** cohorts. Source-validation catchments select the equation;
-target observations are used only for the selected calibration budgets and final scoring.
+target training discharge is masked to one available week per month; test labels are scoring-only.
 
-The model simulates snow and water storage and calibrates three local parameters:
-water capacity, degree-day melt factor and runoff offset. Daily weather drives a
+The model simulates snow and water storage and calibrates water capacity,
+degree-day melt factor and runoff offset. Optional diversion adds two coefficients.
+Daily weather drives a
 continuous hindcast; observed discharge is never assimilated. The equation is a
 teacher approximation, not an established physical law. Complete daily CAMELS-CH
 weather records including spin-up are required. Missing discharge labels are
-supported; budgets use the first N available observations.
+supported. Monthly masking keeps days 1–7, or the first later nonempty seven-day block. Partial weeks are not filled.
 """)
         fields, controls = [], []
-        defaults = asdict(CaseStudyConfig())
+        defaults = case_study_tab_defaults()
         gr.Markdown("**Assign catchment roles yourself.** Observation counts are guidance; "
                     "you decide which catchments are sources, source-validation or targets. "
-                    "Any selected target can use a restricted local observation budget.")
+                    "Monthly masking makes every selected target data-scarce by exposing one available week per training month.")
+        available = {choice[1] if isinstance(choice, (tuple, list)) else choice for choice in choices}
+        preset_controls = []
+        with gr.Row():
+            for preset in KAN_COHORT_PRESETS:
+                members = set().union(*(preset[role] for role in COHORT_ROLES))
+                preset_controls.append(gr.Checkbox(label=preset["name"],
+                    value=members <= available and cohort_preset_selected(preset, defaults),
+                    interactive=members <= available))
+        gr.Markdown("Tick a set to add its source, validation and target basins; untick it to remove them. "
+                    "Multiple checked sets combine into one run, not separate experiments. "
+                    "For one split, leave only its checkbox checked. Manual basin edits remain available. "
+                    "Sets unavailable in the current dataset are disabled.")
         for name, label in (("source_basins", "Source catchments · your selection"),
                             ("validation_basins", "Source-validation catchments · your selection"),
                             ("target_basins", "Target catchments · your selection")):
-            controls.append(gr.CheckboxGroup(choices, label=label))
+            controls.append(gr.CheckboxGroup(choices, value=[b for b in defaults[name] if b in available], label=label))
             fields.append(name)
+
+        def preset_updates(cohorts):
+            return [gr.update(value=cohort_preset_selected(preset, cohorts)) for preset in KAN_COHORT_PRESETS]
+
+        def choose_preset(preset_id, enabled, sources, validations, targets):
+            cohorts = apply_cohort_preset(preset_id, enabled,
+                dict(zip(COHORT_ROLES, (sources or [], validations or [], targets or []))), available)
+            return [cohorts[role] for role in COHORT_ROLES] + preset_updates(cohorts)
+
+        def sync_presets(sources, validations, targets):
+            return preset_updates(dict(zip(COHORT_ROLES, (sources or [], validations or [], targets or []))))
+
+        def preset_handler(preset_id):
+            def update(enabled, sources, validations, targets):
+                return choose_preset(preset_id, enabled, sources, validations, targets)
+            update.__name__ = "choose_" + preset_id
+            return update
+
+        for preset, control in zip(KAN_COHORT_PRESETS, preset_controls):
+            control.input(preset_handler(preset["id"]), inputs=[control, *controls[:3]],
+                          outputs=[*controls[:3], *preset_controls])
+        for control in controls[:3]:
+            control.input(sync_presets, inputs=controls[:3], outputs=preset_controls)
         with gr.Row():
             for name in ("train_start", "train_end", "validation_start", "validation_end", "test_start", "test_end"):
                 controls.append(gr.Textbox(defaults[name], label=name.replace("_", " ").title()))
@@ -56,14 +93,28 @@ supported; budgets use the first N available observations.
         model_selector = gr.CheckboxGroup(list(COMPARISON_MODELS), value=list(defaults["selected_models"]),
                                           label="Models to include in this comparison")
         controls.append(model_selector); fields.append("selected_models")
-        gr.Markdown("`source_target`: fit source labels, predict targets. `target_target`: fit only budgeted target labels. "
-                    "`mixed_target`: fit sources and budgeted targets. Each scope uses one shared model for the selected cohort. "
-                    "`kan_pure`: frozen source-derived symbolic equation. `kan_tuned`: same equation with three local coefficients calibrated. "
+        feature_isolation = gr.Checkbox(value=defaults["feature_isolation"],
+            label="Feature isolation · MLP with KAN process features and simulator")
+        controls.append(feature_isolation); fields.append("feature_isolation")
+        controls.append(gr.Checkbox(value=defaults["diversion_enabled"],
+            label="Capacity-limited diversion backbone · five local coefficients"))
+        fields.append("diversion_enabled")
+        gr.Markdown("Optional for KAN and process-MLP models. Routes a learned fraction of generated runoff, "
+                    "including overflow, around the gauge up to a learned daily diversion capacity. "
+                    "Teacher training and local calibration use this same backbone. Exports both river discharge "
+                    "and diverted water. Standard backbone has three local coefficients; diversion has five.")
+        gr.Markdown("Optional separate pipeline. Adds `mlp_process_pure` and `mlp_process_tuned`: "
+                    "an MLP using storage/capacity, liquid input/capacity and PET/capacity in the exact KAN simulator. "
+                    "Reuses the corresponding KAN teacher and source parameter prior when selected together; "
+                    "the tuned model fits the same local coefficients using the same masked labels. "
+                    "Complex KAN adds a matching `mlp_process_complex` pair. Can run with all KAN models unchecked.")
+        gr.Markdown("With monthly masking, target and mixed models fit each target independently; no labels flow between targets. Legacy first-N mode pools targets. `source_target`: fit source labels, predict targets. `target_target`: fit only budgeted target labels. "
+                    "`mixed_target`: fit sources and budgeted targets. "
+                    "`kan_pure`: frozen source-derived symbolic equation. `kan_tuned`: same equation with local coefficients calibrated. "
                     "`kan_complex`: independent MLP teacher (at least 24 hidden units, 50 epochs), at least six candidates, "
-                    "and x³/abs symbolic functions, with the same KAN size and three local calibrated coefficients. "
-                    "Budgets are paired by list position across targets; shorter lists retain their last budget. All models use weather-only inputs.")
-        gr.Markdown("**Per-target observation budgets:** enter comma-separated counts for each "
-                    "target, or leave its budget blank to use the defaults above.")
+                    "and x³/abs symbolic functions, with the same KAN size and local calibrated coefficients. "
+                    "In legacy first-N mode, budgets are paired by list position across targets; shorter lists retain their last budget. All models use weather-only inputs.")
+        gr.Markdown("Monthly masking needs no observation budget. The optional legacy `first_n` policy exposes budget controls instead.")
         target_budgets = gr.Dataframe(headers=["Target catchment", "Observation budgets"],
             datatype=["str", "str"], type="array", value=[], interactive=True,
             label="Your target calibration budgets")
@@ -75,19 +126,25 @@ supported; budgets use the first N available observations.
             for name, value in defaults.items():
                 if name in fields or name == "target_observation_budgets":
                     continue
-                if name == "mlp_widths":
+                if name == "observation_policy":
+                    controls.append(gr.Radio(["monthly_week", "first_n"], value=value, label="Target discharge masking"))
+                elif name == "mlp_widths":
                     controls.append(gr.Textbox(",".join(map(str, value)), label="MLP hidden widths"))
                 else:
                     controls.append(gr.Number(value, precision=0 if type(value) is int else None,
                                               label="Required source observations (optional stricter minimum)" if name == "minimum_source_days" else name.replace("_", " ").title()))
                 fields.append(name)
+        policy_control = controls[fields.index("observation_policy")]
+        budget_control = controls[fields.index("observation_budgets")]
+        budget_control.visible = False
+        target_budgets.visible = False
+        policy_control.change(lambda policy: (gr.update(visible=policy == "first_n"), gr.update(visible=policy == "first_n")),
+                              inputs=policy_control, outputs=[budget_control, target_budgets])
         gr.Markdown("""Scan train, validation and test availability for **your manual cohort choices**.
 Available counts follow each selected date range. Used counts show the planned
-labels for the assigned role; multiple target budgets are separate runs. Target
+labels for the assigned role. Monthly masking exposes the earliest available week in each target training month; legacy budgets are separate runs. Target
 test labels are scoring-only and target validation labels are unused.
-Compare gaps and calendar-month coverage as well as counts. The platform does not label catchments
-as high-data or low-data. It checks cohort separation, available weather and
-enough observations for the budgets you choose.
+Targets are made data-scarce by masking; their full record length does not assign their role. Checks verify cohort separation, complete weather and enough retained training/test labels.
 """)
         scan = gr.Button("Scan catchment availability before choosing cohorts")
         coverage_state = gr.State(None)
@@ -130,7 +187,7 @@ enough observations for the budgets you choose.
                     value["target_observation_budgets"][basin] = [int(v.strip()) for v in raw.split(",") if v.strip()]
             return config_from_dict(value, require_cohorts=require_cohorts)
 
-        def coverage_rows(report, search="", role="all", sources=(), validations=(), targets=(), selected_models=None):
+        def coverage_rows(report, search="", role="all", sources=(), validations=(), targets=(), selected_models=None, isolate=None):
             if not report:
                 return pd.DataFrame()
             rows = []
@@ -143,7 +200,8 @@ enough observations for the budgets you choose.
                     continue
                 budgets = report["target_observation_budgets"].get(row["basin_id"], report["default_target_budgets"])
                 usage = planned_usage(row, assigned, budgets, report["minimum_source_days"],
-                                      selected_models if selected_models is not None else report.get("selected_models"))
+                                      selected_models if selected_models is not None else report.get("selected_models"),
+                                      report.get("feature_isolation", False) if isolate is None else isolate)
                 rows.append({"basin_id": row["basin_id"], "name": row["name"], "assigned_role": assigned,
                     "train_available": row["training_observations"], "train_used": usage["train_used"],
                     "validation_available": row["validation_observations"], "validation_used": usage["validation_used"],
@@ -168,16 +226,16 @@ enough observations for the budgets you choose.
                         f"Validation: {ranges['validation']['start']} through {ranges['validation']['end']}. "
                         f"Test: {ranges['test']['start']} through {ranges['test']['end']}. "
                         "Available/used counts are per split and assigned role; test labels are scoring-only.",
-                        coverage_rows(report, values[-2], values[-1], *values[:3], cfg.selected_models), *[gr.update(choices=names) for _ in range(3)])
+                        coverage_rows(report, values[-2], values[-1], *values[:3], cfg.selected_models, cfg.feature_isolation), *[gr.update(choices=names) for _ in range(3)])
             except (ValueError, OSError, RuntimeError) as exc:
                 return None, f"Availability scan failed: {exc}", pd.DataFrame(), *[gr.update() for _ in range(3)]
 
         coverage_outputs = [coverage_state, coverage_status, coverage_table, *controls[:3]]
         scan.click(scan_records, inputs=[*controls, target_budgets, coverage_search, coverage_filter], outputs=coverage_outputs)
-        for component in (coverage_search, coverage_filter, *controls[:3], model_selector):
-            component.change(coverage_rows, inputs=[coverage_state, coverage_search, coverage_filter, *controls[:3], model_selector], outputs=coverage_table)
+        for component in (coverage_search, coverage_filter, *controls[:3], model_selector, feature_isolation):
+            component.change(coverage_rows, inputs=[coverage_state, coverage_search, coverage_filter, *controls[:3], model_selector, feature_isolation], outputs=coverage_table)
         for key, control in zip(fields, controls):
-            if key.endswith("_start") or key.endswith("_end") or key in {"observation_budgets", "minimum_source_days", "warmup_days"}:
+            if key.endswith("_start") or key.endswith("_end") or key in {"observation_policy", "observation_budgets", "minimum_source_days", "warmup_days"}:
                 control.change(lambda: (None, "Setup changed. Scan availability again for these dates and thresholds.",
                                          pd.DataFrame(), *[gr.update(choices=choices) for _ in range(3)]),
                                outputs=coverage_outputs)

@@ -441,3 +441,21 @@ saved results remain readable.
 See [the protocol and usage guide](ensemble_review/KAN_CASE_STUDY.md) and
 [the execution plan](KAN_CASE_STUDY_PLAN.md). The study requires the `kan` extra,
 already included in the root requirements.
+
+### Classical Mamba option
+
+Set `model.complex_expert` to `"mamba"` in regional/API configuration, or choose
+`mamba` in Studio (Mamba (causal convolution) in the Gradio app). The existing
+`"pinnmamba"` option and default are preserved. Both use `mamba_hidden_size`,
+`mamba_layers`, and `mamba_feed_forward_size` (regression head width).
+
+The new model uses Mamba-1 blocks with pre-RMSNorm residual connections,
+expansion factor 2, depthwise causal convolution of width 4, SiLU gating, and
+a selective SSM with state dimension 16. It follows the block equations and
+delta initialization in the [original implementation](https://github.com/state-spaces/mamba/blob/main/mamba_ssm/modules/mamba_simple.py).
+The scan uses ordinary differentiable PyTorch operations, without CUDA extensions;
+it supports CPU, CUDA and MPS but does not include fused kernels or inference caching.
+Regional static attributes use the same context embedding as PINNMamba.
+CLI comparisons accept `--complex mamba`; the KAN case study supports
+`mamba_source_target`, `mamba_target_target`, and `mamba_mixed_target` as optional
+comparison models. Existing comparison defaults are unchanged.

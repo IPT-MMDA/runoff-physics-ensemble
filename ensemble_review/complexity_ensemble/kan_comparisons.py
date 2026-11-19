@@ -34,10 +34,10 @@ def comparison_masks(config, data, scope, plan):
 
 def fit_comparison(architecture, data, masks, config, seed, device, token=None, progress=None):
     """Fixed epochs, equal basin contribution, training-only normalization."""
-    torch.manual_seed(seed + ("pinnmamba", "mlp", "lstm").index(architecture) * 100003)
+    torch.manual_seed(seed + ("pinnmamba", "mlp", "lstm", "mamba").index(architecture) * 100003)
     kwargs = ({"hidden_dims": config.mlp_widths} if architecture == "mlp" else
               {"hidden_dim": config.mamba_hidden_size, "num_layers": config.mamba_layers,
-               "hidden_d_ff": config.mamba_feed_forward_size} if architecture == "pinnmamba" else
+               "hidden_d_ff": config.mamba_feed_forward_size} if architecture in {"pinnmamba", "mamba"} else
               {"hidden_dim": config.lstm_hidden_size, "num_layers": config.lstm_layers})
     model = build_hydrology_complex_expert(architecture, config.sequence_length, 5, kwargs).to(device)
     batches = {}

@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 
 from .hydrology_data import _parse_date
+from .kan_masking import monthly_week_dates
 
 
 @lru_cache(maxsize=2048)
@@ -67,15 +68,15 @@ def _longest_run(flags, value):
     return longest
 
 
-def planned_usage(row, role, budgets, minimum_source_days, selected_models=None):
+def planned_usage(row, role, budgets, minimum_source_days, selected_models=None, feature_isolation=False):
     """Counts are per run; target budgets are alternatives, never summed."""
     train, validation, test = (row.get(k, 0) for k in (
         "training_observations", "validation_observations", "test_observations"))
     train_used = validation_used = test_used = 0
     issues = []
-    needs_sources = selected_models is None or any(m.startswith("kan_") or "_source_" in m or "_mixed_" in m for m in selected_models)
-    needs_validation = selected_models is None or any(m.startswith("kan_") for m in selected_models)
-    needs_targets = selected_models is None or any(m in {"kan_tuned", "kan_complex"} or "_target_target" in m or "_mixed_" in m for m in selected_models)
+    needs_sources = feature_isolation or selected_models is None or any(m.startswith("kan_") or "_source_" in m or "_mixed_" in m for m in selected_models)
+    needs_validation = feature_isolation or selected_models is None or any(m.startswith("kan_") for m in selected_models)
+    needs_targets = feature_isolation or selected_models is None or any(m in {"kan_tuned", "kan_complex"} or "_target_target" in m or "_mixed_" in m for m in selected_models)
     if (role == "source" and not needs_sources) or (role == "validation" and not needs_validation):
         return {"train_used": 0, "validation_used": 0, "test_used": 0, "readiness": "Not used by selected models"}
     if role == "source":
@@ -87,9 +88,12 @@ def planned_usage(row, role, budgets, minimum_source_days, selected_models=None)
         if validation < 3:
             issues.append(f"Needs 3 validation observations; has {validation}")
     elif role == "target":
-        train_used = ", ".join(str(n) if n <= train else f"{n} requested (only {train} available)" for n in budgets) if needs_targets else 0
+        monthly = row.get("observation_policy") == "monthly_week"
+        train_used = row["masked_training_observations"] if monthly and needs_targets else ", ".join(str(n) if n <= train else f"{n} requested (only {train} available)" for n in budgets) if needs_targets else 0
         test_used = test
-        if needs_targets and train < max(budgets):
+        if monthly and needs_targets and train_used < 3:
+            issues.append(f"Needs 3 training observations after monthly masking; has {train_used}")
+        if not monthly and needs_targets and train < max(budgets):
             issues.append(f"Largest training budget is {max(budgets)}; has {train}")
         if test < 3:
             issues.append(f"Needs 3 test observations; has {test}")
@@ -151,9 +155,12 @@ def coverage_inventory(config, catalog, *, series_by_basin=None):
             observed_dates, count, missing_weather = [], 0, len(forcing_dates)
             split_counts = {split: 0 for split in split_dates}
             error = "Record files unavailable, malformed, or missing required columns/dates"
+        masked_count = len(monthly_week_dates(observed_dates))
+        target_count = masked_count if config.observation_policy == "monthly_week" else max(config.budgets_for(basin))
         months = {f"{month:02d}": sum(d.month == month for d in observed_dates) for month in range(1, 13)}
         rows.append({"basin_id": basin, "name": record.name,
-                     "training_observations": count, "training_calendar_days": len(train_dates),
+                     "training_observations": count, "masked_training_observations": masked_count,
+                     "observation_policy": config.observation_policy, "training_calendar_days": len(train_dates),
                      "validation_observations": split_counts["validation"],
                      "test_observations": split_counts["test"],
                      "validation_calendar_days": len(split_dates["validation"]),
@@ -169,17 +176,19 @@ def coverage_inventory(config, catalog, *, series_by_basin=None):
                      "source_ready": count >= config.minimum_source_days and missing_weather == 0,
                      "validation_ready": split_counts["validation"] >= 3 and missing_weather == 0,
                      "target_test_ready": split_counts["test"] >= 3 and missing_weather == 0,
-                     "requested_target_budget": max(config.budgets_for(basin)),
-                     "target_budget_ready": count >= max(config.budgets_for(basin)) and missing_weather == 0,
+                     "requested_target_budget": target_count,
+                     "target_budget_ready": (masked_count >= 3 if config.observation_policy == "monthly_week" else count >= target_count) and missing_weather == 0,
                      "error": error})
     rows.sort(key=lambda r: (-r["training_observations"], r["basin_id"]))
     return {"training_start": start.isoformat(), "as_of": cutoff.isoformat(),
             "dates": split_ranges,
+            "observation_policy": config.observation_policy,
             "default_target_budgets": list(config.observation_budgets),
             "target_observation_budgets": {b: list(v) for b, v in config.target_observation_budgets.items()},
             "selected_models": list(config.selected_models),
+            "feature_isolation": config.feature_isolation,
             "minimum_source_days": config.minimum_source_days, "maximum_target_budget": budget,
             "weather_start": warm_start.isoformat(), "weather_end": forcing_end.isoformat(),
             "role_policy": "Cohort roles are assigned by the user; no high/low-data categories or automatic assignments are applied.",
-            "interpretation": "Counts and seasonal coverage inform your manual roles. Per-target budgets restrict the local data used. Full preflight checks source-validation and target-test labels.",
+            "interpretation": "Roles are your choice. Monthly masking keeps only the earliest available week per target training month; first_n uses observation budgets. Full preflight checks source-validation and target-test labels.",
             "items": rows}

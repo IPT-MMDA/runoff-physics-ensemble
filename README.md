@@ -61,6 +61,14 @@ Launch with `--hyd-responses-root ../datasets/HYD_RESPONSES` or set
 For rolling forecasts, CAMELS-CH and HYD-RESPONSES water states are held at
 their issue-day values rather than reading later state observations.
 
+Rolling inference batches independent forecast windows using **Batch size**
+(`hyperparameters.batch_size`, default 64). Within each window, forecast days
+remain sequential and feed predicted discharge back into the history. Predictions
+stay on the selected device between leads, and evaluation reports completed
+forecast counts for each inference-noise level. Batching preserves issue dates,
+record order, and scoring rules; floating-point results can differ slightly from
+single-window inference. Cancelled seeds are excluded from every noise level.
+
 The Task tab also offers **Hydrological drought (HYD-RESPONSES-style definitions)**.
 Choose trailing or centred seven-day discharge means, seasonal low-flow
 percentiles or a fixed training-period Q347 estimate, and minimum event duration.
@@ -82,6 +90,27 @@ embedding dimension and delay. Rolling forecasts replace future discharge in
 both model and routing histories with predictions. PH requires the `tda` extra
 (`ripser`), already included by the root requirements. Invalid estimates fall
 back to the simple expert. Other training approaches ignore the routing choice.
+
+Select **MoE / learned gate** as the Approach to train a conventional neural gate
+jointly with the simple and complex experts. CLI/API configurations use
+`strategy.approach: "learned_gate"`. The gate is a Linear → Tanh → Linear → Sigmoid
+network over the flattened, training-normalized history window. It produces a
+continuous complex-expert weight for each prediction; static basin attributes
+still enter the experts, but do not enter the gate. It uses the same routed-output
+transformation as the complexity-based models:
+`discharge = softplus((1 - weight) * simple_raw + weight * complex_raw)`.
+
+**Learned gate hidden size** defaults to 32. **Learned gate target complex fraction**
+defaults to 0.5 and controls a soft balancing penalty, not a fixed mixture weight.
+**Routing weight** scales that penalty and the existing small decisiveness penalty;
+set it to zero to disable gate regularization. Physics, interface and compute
+weights retain their usual roles. Complexity scores, percentile, temperature and
+long-history settings are ignored for this approach and disabled in Studio.
+The gate and both experts train for **Epochs**, without teacher/distillation stages
+or fitting to validation/test targets. Rolling forecasts use the causally updated
+history, and inference noise is seen by the gate as well as the experts. Saved
+runs retain the gate settings, parameter count, learned-routing diagnostics, and
+per-prediction weights shown in the routing chart.
 
 The replay's **input-to-prediction diagram** shows which dates feed each
 forecast and which day's discharge is predicted. Its separate teaching bucket
@@ -114,6 +143,46 @@ python -m pip install -e './ensemble_review[animations]'
 
 CPU execution is supported; a compatible PyTorch/CUDA installation is needed
 only if you select a CUDA device. GIF export does not require FFmpeg.
+
+### Inference noise evaluation
+
+In **Model & learning**, enter **Inference noise levels** as comma-separated values
+such as `0.0,0.1,0.2` (default `0.0`). The Gradio training tab has the same field;
+JSON configurations use `hyperparameters.inference_noise_levels: [0.0, 0.1, 0.2]`.
+Each model trains once per seed. At inference, additive Gaussian noise perturbs
+observed dynamic inputs in units of their training-period standard deviation.
+Calendar features, static attributes, missing-value flags, and observed scoring
+targets remain unchanged. Overlapping windows share the same noisy observation
+for each basin/day; each seed uses reproducible draws paired across noise levels.
+Routing and OOD decisions see the noisy inputs too. Training noise is independent.
+
+NSE, KGE, and RMSE are computed separately at every level, pooling seeds as before.
+The headline discharge scores are the arithmetic mean across levels. The experiment
+view retains exact per-level scores plus mean and median for the whole run,
+each catchment, and each forecast lead, with per-seed scores in the detailed JSON.
+Use **Prediction noise** to inspect each level's discharge and routing charts.
+The archive includes `inference_noise_evaluation.json` and
+`inference_noise_predictions.csv`. Default predictions and event/physics diagnostics
+use the lowest requested noise level (`0.0` when included); the view labels this
+reference explicitly. Existing saved runs remain readable.
+
+For hard routing, optionally set a **Routing budget loss pct** in Studio under
+**Routing & hyperparameters**, or use these JSON hyperparameters:
+
+    "routing_budget_loss_pct": 5.0,
+    "routing_budget_noise_level": 0.5,
+    "routing_budget_percentiles": [50, 60, 70, 85, 90, 95]
+
+The runner trains each seed once with the original cutoff, then replays clean
+and noisy validation with the candidate cutoffs. It selects the highest clean
+mean catchment KGE among cutoffs meeting the relative loss budget
+(100 × (clean KGE − noisy KGE) / clean KGE). Relative loss requires positive
+clean KGE. Validation uses paired noise across candidates and a separate draw
+from test. When no cutoff qualifies, the original cutoff is used and the
+report shows the smallest defined validation loss. Test includes noise zero
+and the budget noise level in addition to requested levels. The saved
+configuration's routing_calibration section records each candidate, selection
+and test comparison with the original cutoff. The CLI also prints this section.
 
 ### Apple Silicon / macOS
 
@@ -459,3 +528,149 @@ Regional static attributes use the same context embedding as PINNMamba.
 CLI comparisons accept `--complex mamba`; the KAN case study supports
 `mamba_source_target`, `mamba_target_target`, and `mamba_mixed_target` as optional
 comparison models. Existing comparison defaults are unchanged.
+
+### LightMamba option
+
+Choose `lightmamba` as the complex expert in Studio, **LightMamba (two paths)**
+in Gradio, or set `model.complex_expert` to `"lightmamba"` in regional CLI/API
+configuration. It uses the existing `mamba_hidden_size` (default 16, must be
+even), `mamba_layers` (default 1), and `mamba_feed_forward_size` (default 64)
+settings. Comparison CLIs also accept `--complex lightmamba`.
+
+This implementation follows the window normalization and split-channel
+Multi-Path-Mamba design in [Jia et al. (2024)](https://doi.org/10.2166/nh.2024.063).
+Two independent, pre-normalized Mamba-1 paths process half the hidden channels
+each; a residual MLP then mixes channels. The selective scan reuses the portable
+PyTorch Mamba implementation, with state size 16, convolution width 4, and
+expansion 2. No additional dependencies are required.
+
+The regression head is adapted to this pipeline's multivariate, sequence-to-one
+task. Input features are standardized differently from discharge targets, so
+the head receives each window's mean and scale instead of applying univariate
+output denormalization. Basin attributes enter through a separate embedding,
+which avoids losing constant attributes during window normalization. Only the
+supplied history is used; intermediate outputs are not streaming forecasts.
+The model works with the existing routing, distillation, physics loss, and
+rolling forecast paths. This is a paper-based adaptation, not an exact
+reproduction of the published 10.2K model; run summaries record its actual
+parameter count, which depends on input features and configured dimensions.
+
+### Mamba-2, Mamba-3 and the five-model benchmark
+
+Select `mamba2` or `mamba3` as the complex expert in Studio, Gradio, or regional
+CLI/API configurations. Both use the shared hidden width, layer count, and
+regression-head width. **Mamba-2/3 state size** defaults to 16 and **head dimension**
+to 8; twice the hidden width must be divisible by the head dimension. These are
+compact regression configurations, rather than the large language-model defaults.
+Mamba-3 requires state size >= 4. **Mamba-3 MIMO rank** defaults to 1 (SISO);
+set it to e.g. 4 for internal MIMO. It still forecasts one discharge target.
+
+Mamba-2 implements the scalar-per-head SSD recurrence, joint input-dependent
+B/C projections, causal depthwise convolution, and gated RMS normalization.
+Mamba-3 implements exponential-trapezoidal dynamics, input-dependent decay,
+normalized and biased B/C, rotary state dynamics, and optional MIMO projections.
+Real tensor rotations represent the complex dynamics, so MPS does not require
+complex tensor support. Both use differentiable sequential PyTorch scans;
+there are no Triton/CUDA-extension dependencies, fused kernels, or inference caches.
+Run configurations record the backend, SSM settings, and actual complex-expert
+parameter count. Official fused-kernel throughput claims do not apply to this
+backend. Sources: [Mamba-2](https://proceedings.mlr.press/v235/dao24a.html),
+[Mamba-3](https://arxiv.org/abs/2603.15569), and the
+[reference implementations](https://github.com/state-spaces/mamba/tree/main/mamba_ssm/modules).
+
+The benchmark runner compares `pinnmamba`, `mamba`, `mamba2`, `mamba3`, and
+`lightmamba` in two tracks: the supplied dimensions and approximately matched
+complex-expert parameter budgets. It uses direct supervised training with
+`no_routing`, physics weight zero, and the linear-reservoir diagnostic (no
+auxiliary physics network). Dates, cohorts, epochs, seeds, training noise,
+inference-noise levels, forecast policy, and optional datasets come from your
+saved regional configuration. Use multiple seeds, e.g. `[0, 1, 2]`.
+
+Preview the configurations and parameter counts without training:
+
+```bash
+python -m complexity_ensemble.mamba_benchmark --config path/to/regional.json \
+  --output-dir artifacts/hydrology/mamba_benchmark --plan-only
+```
+
+For a configuration downloaded from the public UI, also pass
+`--data-root /path/to/CAMELS-CH`, since public exports omit server paths.
+Remove `--plan-only` to execute. Each run gets a fresh process for comparable
+CPU peak resident-memory measurements; CUDA runs also record peak allocated
+GPU memory. CPU RSS includes data loading, Python, and artifact writing; MPS
+GPU peak memory is not measured. The report includes both experiment runtime
+and execution wall time including loading, and labels the backend. Each run
+is saved with exact inference-noise scores and predictions. `summary.json` and
+`summary.csv` contain mean/median NSE, KGE and RMSE, parameter counts, runtime,
+and available memory measurements. `plan.json` preserves every configuration.
+The default matched budget is the supplied Mamba-1 expert's count; override with
+`--target-parameters N`. Width and head width are selected using parameter
+counts alone, within 5% of the target (usually 1%); depth and state size stay
+fixed. A budget that cannot be matched fails before training. Actual widths
+and deviations remain in the report so capacity allocation is inspectable.
+
+### HBV and GR4J state-equation PINN losses
+
+In the main page's **07 Physics** block choose `hbv` or `gr4j_cemaneige`.
+The same choices are available in Gradio and regional CLI/API configuration:
+
+```json
+{
+  "physics": {"name": "hbv"},
+  "hyperparameters": {"physics_weight": 0.05}
+}
+```
+
+These are **discrete-time PINNs**, using the daily HBV-light and
+GR4J+CemaNeige equations already implemented for the KAN benchmarks. They
+penalize equations during joint neural training; they do not fit a separate
+simulator and use its discharge as a teacher. The differentiable equations are
+checked against the independent NumPy implementations over snow/rain sequences.
+
+An auxiliary causal GRU (width 16) predicts historical boundary states and a
+terminal head predicts target-day states. HBV predicts five stores plus seven
+routing-queue states; GR4J+CemaNeige predicts snow, snow thermal state,
+production/routing stores, and both 20-day routing queues. The selected complex
+expert still predicts discharge. The physics objective is
+
+```
+L_physics = mean(((state_next - daily_equations(state, P, T, PET, parameters))
+                  / fixed_state_scales)^2)
+            + ((Q_neural - Q_from_equations) / discharge_scale)^2
+L_total   = L_data + physics_weight * L_physics + existing routing/interface terms
+```
+
+Gradients train the discharge expert, state predictor and bounded physical
+coefficients together. Coefficients use the existing benchmark ranges and
+initial values: 14 for HBV, six for GR4J+CemaNeige. They remain constant over time
+for a given basin; static attributes condition them when available, otherwise
+one regional vector is learned. Soil/production capacities and nonnegative
+water states are enforced by the output parameterization. Boundary states are
+inferred from each history window, rather than initialized to empty stores;
+there is no continuous simulator spin-up or cross-window state matching loss.
+Physical states and coefficients are not guaranteed to be uniquely identified
+from discharge supervision.
+
+**Timing:** forecasts still use inputs through day `t-1` to predict day `t`.
+Each daily residual advances the inferred end-of-day state on `d` using weather
+on `d+1`. Target-day weather is supplied only to the training loss and post-hoc
+physics diagnostic, never to the discharge forecast input. Test-day discharge
+does not enter the physics loss inputs. CemaNeige's snow-cover threshold uses
+only each basin's training-period weather. Test physics errors therefore use
+realized weather and are diagnostic, not information available at issue time.
+
+The losses support the existing seven trainable strategies and one-day/rolling
+forecasts with every complex expert. They require precipitation, temperature,
+PET and a daily-mean discharge task; BAFU-only, daily-maximum and nontrainable
+baseline configurations cannot select them. The default remains
+`linear_reservoir`. A weight of zero removes the physics contribution to the
+training objective. New losses add training parameters and computation; setting
+the weight to zero is not a speed optimization. Run configuration exports
+record the formulation, timing, state scaling policy and fitted coefficients
+per seed and basin. `physics_error` is the sum of scaled state/discharge errors;
+its numerical magnitude is not directly comparable to the linear-reservoir
+diagnostic.
+
+Equation references: [HBV-light](https://doi.org/10.5194/hess-16-3315-2012),
+[GR4J](https://doi.org/10.1016/S0022-1694(03)00225-7), and
+[CemaNeige/airGR](https://hydrogr.github.io/airGR/).

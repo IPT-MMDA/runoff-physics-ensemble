@@ -73,12 +73,15 @@ def main() -> None:
 
     summary = {
         "aggregate_metrics": result.aggregate_metrics,
+        "inference_noise_evaluation": result.inference_noise_evaluation,
         "per_basin_metrics": result.per_basin_metrics,
         "parameters": result.parameter_count,
         "runtime_seconds": result.runtime_seconds,
         "failures": result.failures,
         "cancelled": result.cancelled,
     }
+    if "routing_calibration" in result.resolved_config:
+        summary["routing_calibration"] = result.resolved_config["routing_calibration"]
     from .serialization import json_safe
     print(json.dumps(json_safe(summary), indent=2, allow_nan=False))
     if args.save_results and not result.cancelled:

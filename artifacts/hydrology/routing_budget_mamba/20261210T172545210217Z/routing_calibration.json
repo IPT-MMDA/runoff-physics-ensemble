@@ -1,0 +1,184 @@
+{
+  "objective": "maximize_clean_validation_mean_catchment_kge",
+  "max_relative_kge_loss_pct": 5.0,
+  "noise_level": 0.5,
+  "validation_noise_seed_offset": 1300010,
+  "training_percentile": 80.0,
+  "seeds": [
+    {
+      "seed": 0,
+      "status": "selected",
+      "selected": {
+        "percentile": 95.5,
+        "threshold": 19.65127944946289,
+        "clean_kge": 0.6612229415807561,
+        "noisy_kge": 0.6290364761361136,
+        "loss_pct": 4.8677175912402255,
+        "clean_complex_fraction": 0.030361145703611456,
+        "noisy_complex_fraction": 0.04684931506849315,
+        "meets_budget": true
+      },
+      "original": {
+        "percentile": 80.0,
+        "threshold": 14.209378242492676,
+        "clean_kge": 0.6740179061683358,
+        "noisy_kge": 0.6251059473448708,
+        "loss_pct": 7.256774393653757,
+        "clean_complex_fraction": 0.14386052303860522,
+        "noisy_complex_fraction": 0.30587795765877956,
+        "meets_budget": false
+      },
+      "candidates": [
+        {
+          "percentile": 80.0,
+          "threshold": 14.209378242492676,
+          "clean_kge": 0.6740179061683358,
+          "noisy_kge": 0.6251059473448708,
+          "loss_pct": 7.256774393653757,
+          "clean_complex_fraction": 0.14386052303860522,
+          "noisy_complex_fraction": 0.30587795765877956,
+          "meets_budget": false
+        },
+        {
+          "percentile": 95.0,
+          "threshold": 19.224050521850586,
+          "clean_kge": 0.6635678150934677,
+          "noisy_kge": 0.6289115176797817,
+          "loss_pct": 5.222721269084528,
+          "clean_complex_fraction": 0.03399750933997509,
+          "noisy_complex_fraction": 0.052627646326276464,
+          "meets_budget": false
+        },
+        {
+          "percentile": 95.5,
+          "threshold": 19.65127944946289,
+          "clean_kge": 0.6612229415807561,
+          "noisy_kge": 0.6290364761361136,
+          "loss_pct": 4.8677175912402255,
+          "clean_complex_fraction": 0.030361145703611456,
+          "noisy_complex_fraction": 0.04684931506849315,
+          "meets_budget": true
+        },
+        {
+          "percentile": 96.0,
+          "threshold": 20.114700317382812,
+          "clean_kge": 0.6588077523171447,
+          "noisy_kge": 0.6268549945992192,
+          "loss_pct": 4.850088300500705,
+          "clean_complex_fraction": 0.027073474470734743,
+          "noisy_complex_fraction": 0.0410958904109589,
+          "meets_budget": true
+        },
+        {
+          "percentile": 96.5,
+          "threshold": 20.680694580078125,
+          "clean_kge": 0.6582243243550907,
+          "noisy_kge": 0.6247725800213378,
+          "loss_pct": 5.082119134161127,
+          "clean_complex_fraction": 0.023462017434620175,
+          "noisy_complex_fraction": 0.034869240348692404,
+          "meets_budget": false
+        },
+        {
+          "percentile": 97.0,
+          "threshold": 21.346500396728516,
+          "clean_kge": 0.6564541424232788,
+          "noisy_kge": 0.6200621145054133,
+          "loss_pct": 5.543727362817086,
+          "clean_complex_fraction": 0.02004981320049813,
+          "noisy_complex_fraction": 0.028767123287671233,
+          "meets_budget": false
+        },
+        {
+          "percentile": 97.5,
+          "threshold": 22.116336822509766,
+          "clean_kge": 0.6548036646605765,
+          "noisy_kge": 0.6168663505265525,
+          "loss_pct": 5.793693007764269,
+          "clean_complex_fraction": 0.016811955168119553,
+          "noisy_complex_fraction": 0.02311332503113325,
+          "meets_budget": false
+        },
+        {
+          "percentile": 98.0,
+          "threshold": 23.032995223999023,
+          "clean_kge": 0.6531798513141174,
+          "noisy_kge": 0.6155325157918909,
+          "loss_pct": 5.763701290920813,
+          "clean_complex_fraction": 0.01357409713574097,
+          "noisy_complex_fraction": 0.01793275217932752,
+          "meets_budget": false
+        },
+        {
+          "percentile": 98.5,
+          "threshold": 24.395442962646484,
+          "clean_kge": 0.6520768331911776,
+          "noisy_kge": 0.6155534868642929,
+          "loss_pct": 5.601080189913247,
+          "clean_complex_fraction": 0.009315068493150684,
+          "noisy_complex_fraction": 0.013300124533001246,
+          "meets_budget": false
+        },
+        {
+          "percentile": 99.0,
+          "threshold": 26.20768165588379,
+          "clean_kge": 0.6488867869632298,
+          "noisy_kge": 0.6126932895337608,
+          "loss_pct": 5.577783082755227,
+          "clean_complex_fraction": 0.005504358655043586,
+          "noisy_complex_fraction": 0.007995018679950186,
+          "meets_budget": false
+        },
+        {
+          "percentile": 99.5,
+          "threshold": 29.769012451171875,
+          "clean_kge": 0.648369953110912,
+          "noisy_kge": 0.609833641041038,
+          "loss_pct": 5.943568465036786,
+          "clean_complex_fraction": 0.0014943960149439602,
+          "noisy_complex_fraction": 0.00199252801992528,
+          "meets_budget": false
+        },
+        {
+          "percentile": 99.9,
+          "threshold": 38.137210845947266,
+          "clean_kge": 0.6476556501473972,
+          "noisy_kge": 0.6089132725407038,
+          "loss_pct": 5.981940804172124,
+          "clean_complex_fraction": 0.0,
+          "noisy_complex_fraction": 0.0,
+          "meets_budget": false
+        }
+      ],
+      "lowest_loss": {
+        "percentile": 96.0,
+        "threshold": 20.114700317382812,
+        "clean_kge": 0.6588077523171447,
+        "noisy_kge": 0.6268549945992192,
+        "loss_pct": 4.850088300500705,
+        "clean_complex_fraction": 0.027073474470734743,
+        "noisy_complex_fraction": 0.0410958904109589,
+        "meets_budget": true
+      },
+      "test": {
+        "selected": {
+          "clean_kge": 0.6760010332098867,
+          "noisy_kge": 0.6495589340704002,
+          "loss_pct": 3.911547148667842,
+          "clean_complex_fraction": 0.05965217391304348,
+          "noisy_complex_fraction": 0.08168944099378882,
+          "meets_budget": true
+        },
+        "original": {
+          "clean_kge": 0.7086174196458308,
+          "noisy_kge": 0.680593278224709,
+          "loss_pct": 3.95476326776278,
+          "clean_complex_fraction": 0.22131677018633542,
+          "noisy_complex_fraction": 0.3819130434782609,
+          "meets_budget": true
+        }
+      }
+    }
+  ],
+  "checkpoint_source": "artifacts/hydrology/routing_budget_mamba/20261210T170556162280Z/trained_seed_0.pt"
+}

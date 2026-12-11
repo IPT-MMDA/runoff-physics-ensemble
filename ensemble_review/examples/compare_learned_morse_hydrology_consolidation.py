@@ -97,7 +97,7 @@ def main(
         help="Soft routing transition width relative to score IQR (default: 0.15)",
     )
     parser.add_argument("--simple", choices=("rbf", "fourier"), default="rbf")
-    parser.add_argument("--complex", choices=("mlp", "pinnmamba", "mamba"), default="mlp")
+    parser.add_argument("--complex", choices=("mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"), default="mlp")
     parser.add_argument(
         "--models",
         default=",".join(DEFAULT_MODELS),

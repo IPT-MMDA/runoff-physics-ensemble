@@ -106,7 +106,7 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(client.post(path, json=payload).status_code, 401)
                 client.headers["Authorization"] = "Bearer secret"
                 defaults = client.get("/api/v1/case-studies/kan/defaults").json()
-                self.assertEqual([p["id"] for p in defaults["cohort_presets"]], ["set_1", "set_2", "set_3"])
+                self.assertEqual([p["id"] for p in defaults["cohort_presets"]], ["set_1", "set_2", "set_3", "set_4"])
                 response = client.post(path, json=payload)
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(len(response.json()["items"]), 3)
@@ -172,21 +172,30 @@ class CoverageTests(unittest.TestCase):
             try:
                 preset_controls = [c for c in ui.blocks.values() if getattr(c, "label", "") in
                                    {p["name"] for p in KAN_COHORT_PRESETS}]
-                self.assertEqual(len(preset_controls), 3)
-                self.assertEqual([c.value for c in preset_controls], [True, False, False])
+                self.assertEqual(len(preset_controls), 4)
+                self.assertEqual([c.value for c in preset_controls], [True, False, False, False])
                 choose_second = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "choose_set_2")
                 first = [list(KAN_COHORT_PRESETS[0][role]) for role in COHORT_ROLES]
                 first[0].append("manual")
                 combined = choose_second(True, *first)
                 self.assertEqual([len(c) for c in combined[:3]], [19, 10, 6])
-                self.assertEqual([c["value"] for c in combined[3:]], [True, True, False])
+                self.assertEqual([c["value"] for c in combined[3:]], [True, True, False, False])
                 choose_first = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "choose_set_1")
                 remaining = choose_first(False, *combined[:3])
                 self.assertEqual(remaining[0], ["manual", *KAN_COHORT_PRESETS[1]["source_basins"]])
-                self.assertEqual([c["value"] for c in remaining[3:]], [False, True, False])
+                self.assertEqual([c["value"] for c in remaining[3:]], [False, True, False, False])
                 remaining[2].pop()
                 sync = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "sync_presets")
-                self.assertEqual([c["value"] for c in sync(*remaining[:3])], [False, False, False])
+                self.assertEqual([c["value"] for c in sync(*remaining[:3])], [False, False, False, False])
+                shuffle = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "shuffle_set_4")
+                shuffled = shuffle(*remaining[:3])
+                self.assertEqual([len(c) for c in shuffled[:3]], [35, 10, 5])
+                self.assertEqual(len(set().union(*map(set, shuffled[:3]))), 50)
+                self.assertTrue(shuffled[-1]["value"])
+                self.assertTrue(sync(*shuffled[:3])[-1]["value"])
+                choose_fourth = next(f.fn for f in ui.fns.values() if f.fn.__name__ == "choose_set_4")
+                removed = choose_fourth(False, *shuffled[:3])
+                self.assertEqual(removed[:3], [[], [], []])
             finally:
                 ui.close()
 

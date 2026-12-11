@@ -103,7 +103,8 @@ def test_rolling_rollout_ignores_observed_discharge_inside_forecast_block():
 
 
 @pytest.mark.parametrize("approach", ["no_routing", "soft_routing", "ood_fallback", "stacking"])
-def test_event_based_rolling_run_produces_forecasts_and_event_scores(approach):
+@pytest.mark.parametrize("expert", ["mlp", "lightmamba", "mamba2", "mamba3"])
+def test_event_based_rolling_run_produces_forecasts_and_event_scores(approach, expert):
     days = tuple(date(2001, 1, 1) + timedelta(days=index) for index in range(45))
     forcings = torch.stack((torch.arange(45).float() % 6, torch.ones(45),
                             torch.full((45,), 0.5)), dim=1)
@@ -120,7 +121,8 @@ def test_event_based_rolling_run_produces_forecasts_and_event_scores(approach):
                             DateRange("2001-02-01", "2001-02-14"))
     config = RegionalExperimentConfig(
         ".", BasinScopeConfig(("a", "b"), "all_basins"), dates,
-        model=ModelArchitectureConfig(complex_expert="mlp", mlp_widths=(8,)),
+        model=ModelArchitectureConfig(complex_expert=expert, mlp_widths=(8,),
+                                      mamba_hidden_size=8, mamba_feed_forward_size=8),
         strategy=TrainingStrategyConfig(approach, 1),
         hyperparameters=HyperparameterConfig(sequence_length=3, batch_size=128),
         extremes=ExtremeEventConfig(mode="event_based", minimum_days=2),

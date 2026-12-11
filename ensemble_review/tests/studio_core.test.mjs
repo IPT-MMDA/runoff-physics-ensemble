@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { allPages, hanzePerformance, floodPerformance, floodMetricDefinitions, floodScoreColor, floodScoreText, basinAvailability, basinCompatibilityLoaded, coerce, configureBafuTask, automaticBafuRequest, runName, runOptionLabel, envelope, meanByDate, useBenchmarkCoverage } from "../complexity_ensemble/studio/core.js";
+import { routingControlEnabled, noiseMetricRows, allPages, hanzePerformance, floodPerformance, floodMetricDefinitions, floodScoreColor, floodScoreText, basinAvailability, basinCompatibilityLoaded, coerce, configureBafuTask, automaticBafuRequest, runName, runOptionLabel, envelope, meanByDate, useBenchmarkCoverage } from "../complexity_ensemble/studio/core.js";
 
 test("run labels show model and approach and distinguish repeated experiments", () => {
   const run = { run_id: 'experiment-abcdef', config: { model: { complex_expert: 'mlp' }, strategy: { approach: 'no_routing' } } };
@@ -176,4 +176,42 @@ test("HANZE rolling-block averages never mix in sparse fixed-lead scores", () =>
   ], "all");
   assert.deepEqual(scores.basins.get("A").catalogue_recall, { value: 1, count: 1 });
   assert.deepEqual(scores.overall.catalogue_precision, { value: .25, count: 1 });
+});
+
+
+test("noise results keep zero, per-level scores, and summaries without recomputing metrics", () => {
+  const report = { levels: [0, .1, .2].map(noise_level => ({ noise_level,
+    aggregate: { nse: .123456789 - noise_level, kge: 0, rmse_mm_day: noise_level },
+    per_basin: { a: { nse: -noise_level, kge: null, rmse_mm_day: noise_level } },
+    by_lead_day: { "2": { nse: 0, kge: .2, rmse_mm_day: .5 } },
+  })), summary: { aggregate: { mean: { nse: .02 }, median: { nse: .03 } },
+    per_basin: { a: { mean: { nse: -.1 }, median: { nse: -.1 } } },
+    by_lead_day: { "2": { mean: { nse: 0 }, median: { nse: 0 } } } } };
+  const rows = noiseMetricRows(report, "a", "2");
+  assert.equal(rows.length, 15);
+  assert.equal(rows[0].noise, 0);
+  assert.equal(rows[0].nse, .123456789);
+  assert.equal(rows[0].kge, 0);
+  assert.deepEqual(rows.slice(3, 5).map(r => [r.noise, r.nse]), [["mean", .02], ["median", .03]]);
+  assert.equal(rows[5].kge, null);
+  assert.deepEqual(noiseMetricRows({}, "a", "1"), []);
+  assert.deepEqual(noiseMetricRows(null, "a", "1"), []);
+  assert.equal(noiseMetricRows(report, "missing", "1").length, 5);
+});
+
+
+test("MoE controls replace complexity settings while keeping shared losses editable", () => {
+  for (const key of ["learned_gate_hidden_size", "learned_gate_target_complex_fraction"]) {
+    assert.equal(routingControlEnabled("learned_gate", key), true);
+    for (const approach of ["soft_routing", "hard_routing", "distillation", "stacking", "no_routing"]) {
+      assert.equal(routingControlEnabled(approach, key), false);
+    }
+  }
+  for (const key of ["complexity_method", "complexity_percentile", "gate_temperature", "routing_context_length", "embedding_dim", "embedding_delay", "ph_min_persistence", "ph_score", "lyapunov_theiler_window", "lyapunov_fit_horizon", "lyapunov_min_r2"]) {
+    assert.equal(routingControlEnabled("learned_gate", key), false);
+    assert.equal(routingControlEnabled("soft_routing", key), true);
+  }
+  for (const key of ["physics_weight", "interface_weight", "routing_weight", "compute_weight", "inference_noise_levels", "sequence_length", "device"]) {
+    assert.equal(routingControlEnabled("learned_gate", key), true);
+  }
 });

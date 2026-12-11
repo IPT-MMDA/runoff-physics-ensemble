@@ -17,6 +17,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from statistics import mean
 from threading import Event
 from typing import Callable, Iterable, Literal, Mapping, Sequence
 
@@ -53,11 +54,15 @@ _SCOPE_ALIASES = {
     "targets_only": "targets_only", "selected_only": "targets_only",
 }
 TRAINING_APPROACHES = (
-    "soft_routing", "hard_routing", "distillation", "no_routing",
+    "soft_routing", "hard_routing", "learned_gate", "distillation", "no_routing",
     "static_50_50", "ood_fallback", "stacking", "persistence", "seasonal_climatology",
 )
-PHYSICS_MODELS = ("linear_reservoir",)
-PHYSICS_MODEL_REGISTRY = {"linear_reservoir": "linear reservoir water balance"}
+PHYSICS_MODELS = ("linear_reservoir", "hbv", "gr4j_cemaneige")
+PHYSICS_MODEL_REGISTRY = {
+    "linear_reservoir": "linear reservoir water balance",
+    "hbv": "HBV daily state-equation PINN",
+    "gr4j_cemaneige": "GR4J + CemaNeige daily state-equation PINN",
+}
 
 
 def _day(value: date | str) -> date:
@@ -106,6 +111,9 @@ class ModelArchitectureConfig:
     static_embedding_size: int = 8
     lstm_hidden_size: int = 64
     lstm_layers: int = 1
+    mamba_state_size: int = 16
+    mamba_head_dim: int = 8
+    mamba3_mimo_rank: int = 1
 
 
 @dataclass(frozen=True)
@@ -142,6 +150,12 @@ class HyperparameterConfig:
     lyapunov_theiler_window: int = 30
     lyapunov_fit_horizon: int = 20
     lyapunov_min_r2: float = 0.8
+    inference_noise_levels: tuple[float, ...] = (0.0,)
+    learned_gate_hidden_size: int = 32
+    learned_gate_target_complex_fraction: float = 0.5
+    routing_budget_loss_pct: float | None = None
+    routing_budget_noise_level: float = 0.5
+    routing_budget_percentiles: tuple[float, ...] = (50., 55., 60., 65., 70., 75., 85., 90., 95.)
 
 
 @dataclass(frozen=True)
@@ -218,8 +232,25 @@ class RegionalExperimentConfig:
             raise ValueError("each date range must start on or before it ends")
         if not (ranges[0].end < ranges[1].start and ranges[1].end < ranges[2].start):  # type: ignore[operator]
             raise ValueError("train, validation, and test ranges must be ordered and non-overlapping")
-        if self.model.complex_expert not in {"mlp", "pinnmamba", "mamba", "lstm"}:
-            raise ValueError("complex_expert must be mlp, pinnmamba, mamba, or lstm")
+        if self.model.complex_expert not in {"mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba", "lstm"}:
+            raise ValueError("complex_expert must be mlp, pinnmamba, mamba, mamba2, mamba3, lightmamba, or lstm")
+        if self.model.complex_expert in {"mamba2", "mamba3"}:
+            from .mamba2 import positive_dimensions
+            positive_dimensions(mamba_hidden_size=self.model.mamba_hidden_size,
+                                mamba_layers=self.model.mamba_layers,
+                                mamba_feed_forward_size=self.model.mamba_feed_forward_size,
+                                mamba_state_size=self.model.mamba_state_size,
+                                mamba_head_dim=self.model.mamba_head_dim,
+                                mamba3_mimo_rank=self.model.mamba3_mimo_rank)
+            if 2 * self.model.mamba_hidden_size % self.model.mamba_head_dim:
+                raise ValueError("Twice mamba_hidden_size must be divisible by mamba_head_dim")
+            if self.model.complex_expert == "mamba3" and self.model.mamba_state_size < 4:
+                raise ValueError("Mamba-3 mamba_state_size must be at least 4 for rotary state pairs")
+        if self.model.complex_expert == "lightmamba" and (
+            type(self.model.mamba_hidden_size) is not int
+            or self.model.mamba_hidden_size < 2 or self.model.mamba_hidden_size % 2
+        ):
+            raise ValueError("LightMamba mamba_hidden_size must be a positive even integer (two paths)")
         if self.model.simple_expert not in {"rbf", "fourier"}:
             raise ValueError("simple_expert must be 'rbf' or 'fourier'")
         if self.strategy.approach not in TRAINING_APPROACHES:
@@ -234,19 +265,41 @@ class RegionalExperimentConfig:
         epochs = (self.strategy.epochs, self.strategy.complex_teacher_epochs,
                   self.strategy.distillation_epochs, self.strategy.consolidation_epochs)
         hp = self.hyperparameters
+        if self.strategy.approach == "learned_gate":
+            if type(hp.learned_gate_hidden_size) is not int or hp.learned_gate_hidden_size < 1:
+                raise ValueError("learned_gate_hidden_size must be a positive integer")
+            if not math.isfinite(hp.learned_gate_target_complex_fraction) or not 0 <= hp.learned_gate_target_complex_fraction <= 1:
+                raise ValueError("learned_gate_target_complex_fraction must be between 0 and 1")
         if min(epochs) < 1 or hp.sequence_length < 2 or hp.batch_size < 1 or hp.learning_rate <= 0:
             raise ValueError("epoch counts, batch size, sequence length, and learning rate must be positive")
+        if not hp.inference_noise_levels or any(
+            not math.isfinite(level) or level < 0 for level in hp.inference_noise_levels
+        ):
+            raise ValueError("inference_noise_levels must contain finite, non-negative values")
+        if len(set(hp.inference_noise_levels)) != len(hp.inference_noise_levels):
+            raise ValueError("inference_noise_levels must be unique")
+        if hp.routing_budget_loss_pct is not None:
+            if self.strategy.approach != "hard_routing":
+                raise ValueError("routing_budget_loss_pct requires hard_routing")
+            if not math.isfinite(hp.routing_budget_loss_pct) or hp.routing_budget_loss_pct < 0:
+                raise ValueError("routing_budget_loss_pct must be finite and non-negative")
+            if not math.isfinite(hp.routing_budget_noise_level) or hp.routing_budget_noise_level <= 0:
+                raise ValueError("routing_budget_noise_level must be finite and positive")
+            if not hp.routing_budget_percentiles or any(
+                not 0 < value < 100 for value in hp.routing_budget_percentiles
+            ):
+                raise ValueError("routing_budget_percentiles must be a nonempty list of values between 0 and 100")
         if not hp.seeds:
             raise ValueError("at least one seed is required")
         if hp.training_noise < 0 or any(value < 0 for value in (
             hp.physics_weight, hp.interface_weight, hp.routing_weight, hp.compute_weight
         )):
             raise ValueError("noise and loss weights must be non-negative")
-        if not 0 < hp.complexity_percentile < 100 or hp.gate_temperature <= 0:
+        if self.strategy.approach != "learned_gate" and (not 0 < hp.complexity_percentile < 100 or hp.gate_temperature <= 0):
             raise ValueError("complexity percentile and gate temperature are invalid")
         if hp.complexity_method not in {"morse", *SCORE_ROUTING_METHODS}:
             raise ValueError("complexity_method must be morse, ph, takens, or lyapunov (tda is a PH alias)")
-        if hp.complexity_method in SCORE_ROUTING_METHODS:
+        if hp.complexity_method in SCORE_ROUTING_METHODS and self.strategy.approach != "learned_gate":
             span = (hp.embedding_dim - 1) * hp.embedding_delay + 1
             if hp.embedding_dim < 2 or hp.embedding_delay < 1:
                 raise ValueError("embedding_dim must be at least two and embedding_delay positive")
@@ -270,6 +323,12 @@ class RegionalExperimentConfig:
             raise ValueError("OOD quantile or covariance shrinkage is invalid")
         if self.physics.name not in PHYSICS_MODELS:
             raise ValueError(f"physics model must be one of {PHYSICS_MODELS}")
+        if self.physics.name != "linear_reservoir" and (
+            self.strategy.approach in {"persistence", "seasonal_climatology"}
+            or self.benchmark.mode == "bafu_only"
+            or (self.benchmark.mode != "none" and self.benchmark.target == "daily_max")
+        ):
+            raise ValueError("HBV/GR4J PINNs require a trainable daily-mean model with weather inputs")
         if self.physics.optimization_mode != "none":
             raise ValueError("Regional KAN corrections have been removed. Use the separate KAN case study pipeline.")
         if self.extremes.mode not in {"none", "statistical", "event_based", "drought"}:
@@ -509,6 +568,8 @@ class RegionalSplit:
     basin_ids: tuple[str, ...]
     routing_inputs: torch.Tensor | None = None
     routing_features: torch.Tensor | None = None
+    physics_weather: torch.Tensor | None = None
+    physics_snow_threshold: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -603,6 +664,7 @@ def make_regional_hydrology_data(
     *,
     sequence_length: int = 30,
     routing_context_length: int | None = None,
+    include_physics: bool = False,
 ) -> RegionalHydrologyData:
     """Create windows first, then assign them by target date without leakage."""
     if sequence_length < 2:
@@ -631,13 +693,22 @@ def make_regional_hydrology_data(
     else:
         static_mean, static_scale = torch.empty(0), torch.empty(0)
 
-    buckets: dict[str, list[tuple[torch.Tensor, torch.Tensor, float, date, str, torch.Tensor, torch.Tensor]]] = {
+    buckets: dict[str, list[tuple]] = {
         "train": [], "validation": [], "test": []
     }
     all_train_physical: list[torch.Tensor] = []
     all_train_targets: list[float] = []
     for basin in relevant:
         series = series_by_basin[basin]
+        weather_indices = ([forcing_names.index(name) for name in ("precipitation", "temperature", "pet")]
+                           if include_physics and {"precipitation", "temperature", "pet"}.issubset(forcing_names) else None)
+        snow_threshold = float("nan")
+        if weather_indices is not None:
+            training_weather = series.forcings[
+                torch.tensor([dates.train.contains(day) for day in series.dates]), :][:, weather_indices]
+            if len(training_weather):
+                annual_snow = (training_weather[:, 0] * ((3 - training_weather[:, 1]) / 4).clamp(0, 1)).mean() * 365.25
+                snow_threshold = max(.9 * float(annual_snow), 1e-6)
         day_of_year = torch.tensor([item.timetuple().tm_yday for item in series.dates], dtype=torch.float32)
         angle = 2.0 * torch.pi * day_of_year / 365.25
         features = torch.cat((series.forcings, series.discharge[:, None],
@@ -658,7 +729,10 @@ def make_regional_hydrology_data(
                 window = features[first:target_index]
                 buckets[split_name].append((window, window, float(series.discharge[target_index]),
                                             target_date, basin, static,
-                                            features[target_index - routing_context_length:target_index]))
+                                            features[target_index - routing_context_length:target_index],
+                                            series.forcings[first + 1:target_index + 1, :][:, weather_indices]
+                                            if weather_indices is not None else None,
+                                            snow_threshold))
                 if split_name == "train":
                     all_train_physical.append(window)
                     all_train_targets.append(float(series.discharge[target_index]))
@@ -682,7 +756,11 @@ def make_regional_hydrology_data(
         return RegionalSplit(normalized, physical, statics,
                              torch.tensor([row[2] for row in rows]) / discharge_scale,
                              tuple(row[3] for row in rows), tuple(row[4] for row in rows),
-                             (torch.stack([row[6] for row in rows]) - feature_mean) / feature_scale)
+                             (torch.stack([row[6] for row in rows]) - feature_mean) / feature_scale,
+                             physics_weather=(torch.stack([row[7] for row in rows])
+                                              if rows[0][7] is not None else None),
+                             physics_snow_threshold=(torch.tensor([row[8] for row in rows])
+                                                     if include_physics else None))
     return RegionalHydrologyData(build("train"), build("validation"), build("test"),
                                  tuple(feature_names), static_names, feature_mean, feature_scale,
                                  static_mean, static_scale, discharge_scale,
@@ -736,6 +814,8 @@ class ExperimentResult:
     forecast_metrics: dict[str, dict[str, float | int]] = field(default_factory=dict)
     drought_details: dict[str, list[dict[str, object]]] = field(default_factory=dict)
     hanze_details: dict[str, object] = field(default_factory=dict)
+    inference_noise_evaluation: dict[str, object] = field(default_factory=dict)
+    inference_noise_predictions: dict[float, list[PredictionRecord]] = field(default_factory=dict)
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -758,6 +838,10 @@ def _architecture_kwargs(config: ModelArchitectureConfig, input_dim: int) -> tup
     })
     if config.complex_expert == "lstm":
         complex_kwargs = {"hidden_dim": config.lstm_hidden_size, "num_layers": config.lstm_layers}
+    if config.complex_expert in {"mamba2", "mamba3"}:
+        complex_kwargs.update(d_state=config.mamba_state_size, head_dim=config.mamba_head_dim)
+        if config.complex_expert == "mamba3":
+            complex_kwargs["mimo_rank"] = config.mamba3_mimo_rank
     if config.simple_expert == "rbf":
         simple_kwargs = {"n_centers": config.rbf_centers}
         if config.rbf_width is not None:
@@ -778,8 +862,17 @@ def _train(
     hp, strategy = config.hyperparameters, config.strategy
     inputs, physical = split.inputs.to(device), split.physical_inputs.to(device)
     static, targets = split.static_inputs.to(device), split.targets.to(device)
+    physics_weather = None if split.physics_weather is None else split.physics_weather.to(device)
+    snow_threshold = None if split.physics_snow_threshold is None else split.physics_snow_threshold.to(device)
     routing_features = None if split.routing_features is None else split.routing_features.to(device)
-    if strategy.approach in {"soft_routing", "hard_routing", "distillation"}:
+
+    def physics_arguments(indices, noisy):
+        if model.state_pinn is None:
+            return {}
+        return dict(normalized_inputs=noisy, static_inputs=static[indices],
+                    physics_weather=None if physics_weather is None else physics_weather[indices],
+                    physics_snow_threshold=None if snow_threshold is None else snow_threshold[indices])
+    if strategy.approach in {"soft_routing", "hard_routing", "learned_gate", "distillation"}:
         model.fit_router(inputs, routing_features)
     generator = seeded_generator(device, seed + 104729)
 
@@ -818,7 +911,8 @@ def _train(
                     discharge = model._positive_discharge(torch.lerp(
                         soft.simple_raw, soft.complex_raw, route[:, None]))
                     data_loss = (discharge.squeeze(-1) - targets[indices]).square().mean()
-                    physics = model.physics_residual(discharge, physical[indices]).square().mean()
+                    physics = model.physics_residual(discharge, physical[indices],
+                                                     **physics_arguments(indices, noisy)).square().mean()
                     transition = 4 * soft.complex_weight * (1 - soft.complex_weight)
                     interface = (transition * (soft.simple_raw-soft.complex_raw).square().squeeze(-1)).mean()
                     routing = model.router.regularization(model._router_features(noisy, batch_routing))
@@ -829,7 +923,9 @@ def _train(
                                         static_inputs=static[indices], physics_weight=hp.physics_weight,
                                         interface_weight=hp.interface_weight,
                                         routing_weight=hp.routing_weight,
-                                        compute_weight=hp.compute_weight).total
+                                        compute_weight=hp.compute_weight,
+                                        physics_weather=None if physics_weather is None else physics_weather[indices],
+                                        physics_snow_threshold=None if snow_threshold is None else snow_threshold[indices]).total
                 loss.backward(); optimizer.step()
                 total += float(loss.detach()) * len(indices)
             traces.setdefault(phase, []).append(total / len(inputs))
@@ -839,7 +935,7 @@ def _train(
 
     config_data_names = feature_names
     if strategy.approach in {"no_routing", "static_50_50", "ood_fallback", "stacking"}:
-        parameters = [*model.complex_expert.parameters(), model.raw_response, model.raw_recession]
+        parameters = [*model.complex_expert.parameters(), *model.physics_parameters()]
         if strategy.approach != "no_routing":
             parameters.extend(model.simple_expert.parameters())
         optimizer = torch.optim.Adam(parameters, lr=hp.learning_rate)
@@ -860,7 +956,8 @@ def _train(
                 complex_loss = (
                     (complex_prediction.squeeze(-1) - targets[indices]).square().mean()
                     + hp.physics_weight
-                    * model.physics_residual(complex_prediction, physical[indices]).square().mean()
+                    * model.physics_residual(complex_prediction, physical[indices],
+                                             **physics_arguments(indices, noisy)).square().mean()
                 )
                 if strategy.approach == "no_routing":
                     loss = complex_loss
@@ -871,7 +968,8 @@ def _train(
                     simple_loss = (
                         (simple_prediction.squeeze(-1) - targets[indices]).square().mean()
                         + hp.physics_weight
-                        * model.physics_residual(simple_prediction, physical[indices]).square().mean()
+                        * model.physics_residual(simple_prediction, physical[indices],
+                                                 **physics_arguments(indices, noisy)).square().mean()
                     )
                     loss = 0.5 * (simple_loss + complex_loss)
                 loss.backward()
@@ -884,13 +982,13 @@ def _train(
                     f"seed {seed}: {strategy.approach} epoch {epoch + 1}/{strategy.epochs}",
                 )
         return
-    if strategy.approach in {"soft_routing", "hard_routing"}:
+    if strategy.approach in {"soft_routing", "hard_routing", "learned_gate"}:
         run_joint(strategy.epochs, strategy.approach, strategy.approach == "hard_routing")
         return
 
     # Complex teacher -> simple student on hard simple-space -> consolidation.
     complex_optimizer = torch.optim.Adam([
-        *model.complex_expert.parameters(), model.raw_response, model.raw_recession
+        *model.complex_expert.parameters(), *model.physics_parameters()
     ], lr=hp.learning_rate)
     for epoch in range(strategy.complex_teacher_epochs):
         if _cancelled(token): return
@@ -900,7 +998,8 @@ def _train(
             noisy = _add_observation_noise(inputs[indices], config_data_names, hp.training_noise, generator)
             complex_optimizer.zero_grad()
             prediction = model._positive_discharge(model.complex_expert(noisy, static[indices]))
-            loss = (prediction.squeeze(-1)-targets[indices]).square().mean() + hp.physics_weight * model.physics_residual(prediction, physical[indices]).square().mean()
+            loss = (prediction.squeeze(-1)-targets[indices]).square().mean() + hp.physics_weight * model.physics_residual(
+                prediction, physical[indices], **physics_arguments(indices, noisy)).square().mean()
             loss.backward(); complex_optimizer.step(); total += float(loss.detach())*len(indices)
         traces.setdefault("complex_teacher", []).append(total/len(inputs))
         if progress:
@@ -1021,11 +1120,17 @@ def _rolling_test_predictions(
     config: RegionalExperimentConfig, seed: int, device: torch.device,
     *, stacking_weight: float | None, ood_detector: MahalanobisOODDetector | None,
     complexity_estimates: list[torch.Tensor] | None = None,
+    compute_physics: bool = True,
+    progress_callback: ProgressCallback | None = None,
+    cancellation_token: object | None = None,
 ) -> list[PredictionRecord]:
     """Forecast non-overlapping blocks, replacing future observed flow with predictions.
 
     Future meteorological covariates are historical observations, so this is a
     perfect-weather hindcast rather than an operational weather forecast.
+
+    Independent issue windows share a batch; leads within each issue remain
+    sequential. Predictions stay on the device until the whole batch is done.
     """
     result: list[PredictionRecord] = []
     q_index = data.feature_names.index("previous_discharge")
@@ -1039,8 +1144,12 @@ def _rolling_test_predictions(
     estimator = getattr(model, "complexity_estimator", None)
     if config.strategy.approach not in {"soft_routing", "hard_routing", "distillation"}:
         estimator = None
+    blocks: list[list[int]] = []
+    by_basin: dict[str, list[int]] = {}
+    for index, basin in enumerate(data.test.basin_ids):
+        by_basin.setdefault(basin, []).append(index)
     for basin in data.target_basins:
-        indices = [index for index, item in enumerate(data.test.basin_ids) if item == basin]
+        indices = by_basin.get(basin, [])
         indices.sort(key=lambda index: data.test.target_dates[index])
         continuous: list[list[int]] = []
         for index in indices:
@@ -1050,58 +1159,111 @@ def _rolling_test_predictions(
             continuous[-1].append(index)
         for segment in continuous:
             for offset in range(0, len(segment), horizon):
-                block = segment[offset:offset + horizon]
-                issue_date = data.test.target_dates[block[0]] - timedelta(days=1)
-                # Water-state observations after issue time are unknown. Persist
-                # the issue-day state (and its mask) throughout this forecast.
-                issue_states = data.test.inputs[block[0], -1, state_indices].to(device)
-                issue_physical_states = data.test.physical_inputs[block[0], -1, state_indices].to(device)
-                predicted_flow: dict[date, float] = {}
-                for lead, index in enumerate(block, 1):
-                    day = data.test.target_dates[index]
-                    normalized = data.test.inputs[index:index + 1].to(device).clone()
-                    physical = data.test.physical_inputs[index:index + 1].to(device).clone()
-                    history = None
-                    if estimator is not None:
-                        assert data.test.routing_inputs is not None
-                        history = data.test.routing_inputs[index:index + 1].to(device).clone()
-                        for history_index in range(history.shape[1]):
-                            history_date = day - timedelta(days=history.shape[1] - history_index)
-                            if history_date in predicted_flow:
-                                history[0, history_index, q_index] = (predicted_flow[history_date] - mean) / std
-                    for sequence_index in range(normalized.shape[1]):
-                        input_date = day - timedelta(days=normalized.shape[1] - sequence_index)
-                        if input_date > issue_date and state_indices:
-                            normalized[0, sequence_index, state_indices] = issue_states
-                            physical[0, sequence_index, state_indices] = issue_physical_states
-                        if input_date in predicted_flow:
-                            value = predicted_flow[input_date]
-                            physical[0, sequence_index, q_index] = value
-                            normalized[0, sequence_index, q_index] = (value - mean) / std
-                    static = data.test.static_inputs[index:index + 1].to(device)
-                    routing_features = estimator.estimate(history) if history is not None else None
-                    if routing_features is not None and complexity_estimates is not None:
-                        complexity_estimates.append(routing_features.detach().cpu())
-                    output, ood_score = _predict_with_approach(
-                        model, normalized, static, config.strategy.approach,
-                        stacking_weight=stacking_weight, ood_detector=ood_detector,
-                        routing_features=routing_features,
-                    )
-                    value = float(output.discharge[0, 0].cpu()) * scale
-                    predicted_flow[day] = value
-                    residual = float(model.physics_residual(output.discharge, physical).square()[0].cpu()) if getattr(model, "physics_available", False) else float("nan")
-                    result.append(PredictionRecord(
-                        seed, basin, day, float(data.test.targets[index]) * scale, value,
-                        float(output.complex_weight[0].cpu()), residual,
-                        float(ood_score[0].cpu()),
-                        float(ood_detector.threshold.cpu()) if ood_detector is not None else float("nan"),
-                        issue_date, lead,
-                    ))
+                blocks.append(segment[offset:offset + horizon])
+
+    total = sum(map(len, blocks))
+    completed = 0
+    threshold = float(ood_detector.threshold.cpu()) if ood_detector is not None else float("nan")
+    batch_size = config.hyperparameters.batch_size
+    for first in range(0, len(blocks), batch_size):
+        if _cancelled(cancellation_token):
+            return []
+        batch = blocks[first:first + batch_size]
+        starts = [block[0] for block in batch]
+        max_leads = max(map(len, batch))
+        # Columns hold unscaled discharge, complex weight, squared physics
+        # residual, and OOD score. Only completed leads are read below.
+        values = data.test.inputs.new_full((len(batch), max_leads, 4), float("nan"), device=device)
+        scores = None
+        if state_indices:
+            issue_states = data.test.inputs[starts, -1][:, state_indices].to(device)
+            issue_physical_states = data.test.physical_inputs[starts, -1][:, state_indices].to(device)
+        for lead in range(max_leads):
+            if _cancelled(cancellation_token):
+                return []
+            active = [position for position, block in enumerate(batch) if lead < len(block)]
+            positions = torch.tensor(active, dtype=torch.long, device=device)
+            indices = [batch[position][lead] for position in active]
+            # Advanced indexing creates private copies: overwrites cannot change
+            # source observations used by another issue or noise level.
+            normalized = data.test.inputs[indices].to(device)
+            physical = data.test.physical_inputs[indices].to(device)
+            count = min(lead, normalized.shape[1])
+            if count:
+                flow = values[positions, lead - count:lead, 0] * scale
+                physical[:, -count:, q_index] = flow
+                normalized[:, -count:, q_index] = (flow - mean) / std
+                # Persist both issue-day water states and availability masks.
+                if state_indices:
+                    normalized[:, -count:, state_indices] = issue_states[positions, None, :]
+                    physical[:, -count:, state_indices] = issue_physical_states[positions, None, :]
+            history = None
+            if estimator is not None:
+                assert data.test.routing_inputs is not None
+                history = data.test.routing_inputs[indices].to(device)
+                count = min(lead, history.shape[1])
+                if count:
+                    flow = values[positions, lead - count:lead, 0] * scale
+                    history[:, -count:, q_index] = (flow - mean) / std
+            static = data.test.static_inputs[indices].to(device)
+            routing_features = estimator.estimate(history) if history is not None else None
+            if routing_features is not None and complexity_estimates is not None:
+                if scores is None:
+                    scores = routing_features.new_empty((len(batch), max_leads, routing_features.shape[-1]))
+                scores[positions, lead] = routing_features.detach()
+            output, ood_score = _predict_with_approach(
+                model, normalized, static, config.strategy.approach,
+                stacking_weight=stacking_weight, ood_detector=ood_detector,
+                routing_features=routing_features,
+            )
+            residual = output.discharge.new_full((len(indices),), float("nan"))
+            if compute_physics and getattr(model, "physics_available", False):
+                physics_kwargs = {}
+                if getattr(model, "state_pinn", None) is not None:
+                    physics_kwargs = dict(normalized_inputs=normalized, static_inputs=static,
+                        physics_weather=data.test.physics_weather[indices].to(device),
+                        physics_snow_threshold=data.test.physics_snow_threshold[indices].to(device))
+                residual = model.physics_residual(output.discharge, physical, **physics_kwargs).square().reshape(-1)
+            values[positions, lead] = torch.stack((
+                output.discharge[:, 0], output.complex_weight, residual, ood_score,
+            ), dim=-1)
+
+        # Transfer once per batch, then restore basin/issue/lead record order.
+        host_values = values.detach().cpu().tolist()
+        host_scores = scores.detach().cpu() if scores is not None else None
+        for position, block in enumerate(batch):
+            issue_date = data.test.target_dates[block[0]] - timedelta(days=1)
+            if host_scores is not None:
+                complexity_estimates.append(host_scores[position, :len(block)])
+            for lead, index in enumerate(block):
+                discharge, weight, residual, ood_score = host_values[position][lead]
+                result.append(PredictionRecord(
+                    seed, data.test.basin_ids[index], data.test.target_dates[index],
+                    float(data.test.targets[index]) * scale, discharge * scale,
+                    weight, residual, ood_score, threshold, issue_date, lead + 1,
+                ))
+        completed += sum(map(len, batch))
+        if progress_callback:
+            progress_callback(completed / total, f"{completed}/{total} rolling forecasts")
     return result
 
 
 def _resolved(config: RegionalExperimentConfig, data: RegionalHydrologyData) -> dict[str, object]:
     value = asdict(config)
+    if config.physics.name != "linear_reservoir":
+        value["physics_contract"] = {
+            "formulation": "discrete_time_state_equation_pinn",
+            "model": config.physics.name,
+            "state_predictor": "auxiliary causal GRU with terminal state head",
+            "initial_condition": "inferred window boundary states; no empty-store simulation",
+            "residual": "mean squared scaled state transitions + squared scaled target discharge relation",
+            "state_scale": "fixed reference magnitudes",
+            "parameter_policy": "bounded time-constant regional parameters, conditioned on static attributes when available",
+            "weather_alignment": "transition from end of input day d uses weather on d+1",
+            "target_day_weather": "training residual and post-hoc diagnostic only; excluded from forecast inputs",
+            "snow_climatology": "training-period weather only, per basin",
+            "target_discharge_in_physics_inputs": False,
+        }
     value["data_root"] = str(config.data_root)
     for name in ("bafu_root", "bafu_statistics_zip", "bafu_return_levels"):
         if value.get(name) is not None:
@@ -1222,7 +1384,13 @@ def prepare_regional_data(config, *, catalog=None, series_by_basin=None, audit_o
     builder = preview_regional_hydrology_data if audit_only else make_regional_hydrology_data
     data = builder(series, attrs, scope, config.dates,
                                         sequence_length=hp.sequence_length,
-                                        routing_context_length=context_length)
+                                        routing_context_length=context_length,
+                                        **({"include_physics": config.physics.name != "linear_reservoir"}
+                                           if not audit_only else {}))
+    if config.physics.name != "linear_reservoir" and not {
+        "precipitation", "temperature", "pet"
+    }.issubset(data.feature_names):
+        raise ValueError("HBV/GR4J PINN losses require precipitation, temperature and pet")
     data.skipped_basins.update(load_failures)
     if config.benchmark.mode != "none" and config.benchmark.strict_cohort and data.skipped_basins:
         raise ValueError("Strict benchmark cohort has incomplete windows: " + str(dict(data.skipped_basins)))
@@ -1256,6 +1424,126 @@ def _baseline_predictions(config, data, series, seed):
     return records
 
 
+def _test_predictions(model, data, config, seed, device, stacking_weight, detector, complexity_estimates,
+                      *, progress_callback=None, cancellation_token=None, compute_physics=True):
+    hp = config.hyperparameters
+    routed_approaches = {"soft_routing", "hard_routing", "distillation"}
+    predictions = []
+    if config.forecast.mode == "rolling":
+        predictions.extend(_rolling_test_predictions(
+            model, data, config, seed, device,
+            stacking_weight=stacking_weight, ood_detector=detector,
+            complexity_estimates=complexity_estimates, compute_physics=compute_physics,
+            progress_callback=progress_callback, cancellation_token=cancellation_token,
+        ))
+    else:
+        output, ood_score = _predict_with_approach(
+            model, data.test.inputs.to(device), data.test.static_inputs.to(device),
+            config.strategy.approach, stacking_weight=stacking_weight,
+            ood_detector=detector,
+            routing_features=(data.test.routing_features.to(device)
+                              if data.test.routing_features is not None else None),
+        )
+        predicted = output.discharge.squeeze(-1).cpu() * data.discharge_scale
+        if data.test.routing_features is not None and config.strategy.approach in routed_approaches:
+            complexity_estimates.append(data.test.routing_features)
+        observed = data.test.targets * data.discharge_scale
+        residual_batches = []
+        for first in range(0, len(predicted) if compute_physics else 0, hp.batch_size):
+            rows = slice(first, first + hp.batch_size)
+            residual_batches.append(model.physics_residual(
+                output.discharge[rows], data.test.physical_inputs[rows].to(device),
+                normalized_inputs=data.test.inputs[rows].to(device),
+                static_inputs=data.test.static_inputs[rows].to(device),
+                physics_weather=None if data.test.physics_weather is None else data.test.physics_weather[rows].to(device),
+                physics_snow_threshold=None if data.test.physics_snow_threshold is None else data.test.physics_snow_threshold[rows].to(device),
+            ).square().cpu())
+        residual = torch.cat(residual_batches) if residual_batches else torch.full_like(predicted, float("nan"))
+        for index in range(len(predicted)):
+            predictions.append(PredictionRecord(
+                seed, data.test.basin_ids[index], data.test.target_dates[index],
+                float(observed[index]), float(predicted[index]),
+                float(output.complex_weight[index].cpu()), float(residual[index]) if getattr(model, "physics_available", False) else float("nan"),
+                float(ood_score[index].cpu()),
+                float(detector.threshold.cpu()) if detector is not None else float("nan"),
+                data.test.target_dates[index] - timedelta(days=1), 1,
+            ))
+    return predictions
+
+
+def _routing_budget_scores(clean_rows, noisy_rows, max_loss_pct):
+    from .inference_noise import prediction_metrics
+
+    def summarize(rows):
+        by_basin = {}
+        for row in rows:
+            by_basin.setdefault(row.basin_id, []).append(row)
+        return mean(prediction_metrics(basin)["kge"] for basin in by_basin.values()), mean(
+            row.complex_weight for row in rows
+        )
+
+    clean_kge, clean_fraction = summarize(clean_rows)
+    noisy_kge, noisy_fraction = summarize(noisy_rows)
+    loss = (100 * (clean_kge - noisy_kge) / clean_kge
+            if clean_kge > 0 and math.isfinite(clean_kge) and math.isfinite(noisy_kge) else None)
+    return {
+        "clean_kge": clean_kge, "noisy_kge": noisy_kge, "loss_pct": loss,
+        "clean_complex_fraction": clean_fraction, "noisy_complex_fraction": noisy_fraction,
+        "meets_budget": loss is not None and (
+            loss <= max_loss_pct or math.isclose(loss, max_loss_pct, abs_tol=1e-9)
+        ),
+    }
+
+
+def _calibrate_routing_budget(model, data, config, seed, device, original_threshold, *,
+                              cancellation_token=None, progress_callback=None):
+    from .inference_noise import noisy_test_data
+
+    hp = config.hyperparameters
+    percentiles = sorted({hp.complexity_percentile, *hp.routing_budget_percentiles})
+    router = model.router
+    reference = model._router_features(data.train.inputs.to(device), data.train.routing_features)
+    scores = router.reference_scores(reference)
+    quantiles = scores.new_tensor(percentiles) / 100
+    thresholds = torch.quantile(scores, quantiles).cpu().tolist()
+    thresholds[percentiles.index(hp.complexity_percentile)] = original_threshold
+    clean = replace(data, test=data.validation)
+    # Use independent validation noise and reuse it across threshold candidates.
+    estimator = model.complexity_estimator if config.forecast.mode == "one_day" else None
+    noisy = noisy_test_data(clean, hp.routing_budget_noise_level, seed + 1000003,
+                            estimator=estimator, batch_size=hp.batch_size)
+    candidates = []
+    try:
+        for index, (percentile, threshold) in enumerate(zip(percentiles, thresholds)):
+            if _cancelled(cancellation_token):
+                return None
+            if progress_callback:
+                progress_callback(index / len(percentiles), f"Validation routing cutoff p{percentile:g}")
+            router.threshold.fill_(threshold)
+            rows = [_test_predictions(model, split, config, seed, device, None, None, [],
+                                      cancellation_token=cancellation_token, compute_physics=False)
+                    for split in (clean, noisy)]
+            if _cancelled(cancellation_token):
+                return None
+            candidates.append({
+                "percentile": percentile, "threshold": threshold,
+                **_routing_budget_scores(*rows, hp.routing_budget_loss_pct),
+            })
+    finally:
+        router.threshold.fill_(original_threshold)
+    baseline = candidates[percentiles.index(hp.complexity_percentile)]
+    feasible = [row for row in candidates if row["meets_budget"]]
+    selected = max(feasible, key=lambda row: (
+        row["clean_kge"], row["noisy_kge"], -abs(row["percentile"] - hp.complexity_percentile)
+    )) if feasible else baseline
+    losses = [row for row in candidates if row["loss_pct"] is not None]
+    return {
+        "seed": seed, "status": "selected" if feasible else "no_feasible_threshold",
+        "selected": selected, "original": baseline, "candidates": candidates,
+        "lowest_loss": min(losses, key=lambda row: row["loss_pct"]) if losses else None,
+    }
+
+
 def run_regional_experiment(
     config: RegionalExperimentConfig,
     progress_callback: ProgressCallback | None = None,
@@ -1265,6 +1553,8 @@ def run_regional_experiment(
     series_by_basin: Mapping[str, HydrologySeries] | None = None,
 ) -> ExperimentResult:
     """Train one shared regional model per seed and predict selected targets."""
+    from .inference_noise import noisy_test_data, noise_evaluation
+
     started = time.perf_counter(); config.validate()
     device = resolve_device(config.hyperparameters.device)
     catalog = catalog or CAMELSCHCatalog(config.data_root)
@@ -1272,6 +1562,11 @@ def run_regional_experiment(
     training = effective_training_basins(config.basins, eligible)
     relevant = tuple(dict.fromkeys((*training, *config.basins.target_basins)))
     hp = config.hyperparameters
+    budget_enabled = hp.routing_budget_loss_pct is not None
+    budget_levels = (0.0, hp.routing_budget_noise_level)
+    noise_levels = sorted(set(hp.inference_noise_levels).union(budget_levels if budget_enabled else ()))
+    reference_level = noise_levels[0]
+    predictions_by_noise = {level: [] for level in noise_levels}
     routed_approaches = {"soft_routing", "hard_routing", "distillation"}
     uses_complexity = config.strategy.approach in routed_approaches
     estimator = None
@@ -1334,48 +1629,105 @@ def run_regional_experiment(
     stacking_weights: list[float] = []
     stacking_validation_mses: list[float] = []
     failures: list[str] = []
+    routing_calibrations = []
     resolved["hyperparameters"]["device"] = str(device)
     parameter_count = 0
     for seed_index, seed in enumerate(config.hyperparameters.seeds):
         if _cancelled(cancellation_token): break
         try:
             if config.strategy.approach in {"persistence", "seasonal_climatology"}:
-                predictions.extend(_baseline_predictions(config, data, series, seed))
+                for level in noise_levels:
+                    evaluation_data = noisy_test_data(data, level, seed)
+                    rows = _baseline_predictions(config, evaluation_data, series, seed)
+                    predictions_by_noise[level].extend(rows)
+                    if level == reference_level:
+                        predictions.extend(rows)
                 continue
             torch.manual_seed(seed)
             simple_kwargs, complex_kwargs = _architecture_kwargs(config.model,
                 data.train.inputs.shape[1] * data.train.inputs.shape[2] + data.train.static_inputs.shape[1])
 
             def build_model() -> RoutedHydrologyModel:
-                return RoutedHydrologyModel(
+                model = RoutedHydrologyModel(
                     data.feature_names, data.train.inputs.shape[1], data.discharge_scale,
                     simple_kind=config.model.simple_expert,
                     complex_kind=config.model.complex_expert,
-                    routing=hp.complexity_method if estimator is not None else "morse",
+                    routing=("learned" if config.strategy.approach == "learned_gate"
+                             else hp.complexity_method if estimator is not None else "morse"),
                     complexity_estimator=estimator,
                     complexity_percentile=config.hyperparameters.complexity_percentile,
                     gate_temperature=config.hyperparameters.gate_temperature,
                     simple_kwargs=simple_kwargs, complex_kwargs=complex_kwargs,
                     static_dim=data.train.static_inputs.shape[1],
-                ).to(device)
+                    learned_gate_hidden_dim=hp.learned_gate_hidden_size,
+                    learned_gate_target_complex_fraction=(hp.learned_gate_target_complex_fraction
+                        if config.strategy.approach == "learned_gate" else None),
+                )
+                model.configure_physics(config.physics.name, data.train.static_inputs.shape[1])
+                return model.to(device)
 
             model = build_model()
+            if config.strategy.approach == "learned_gate":
+                resolved["learned_gate"] = {
+                    "architecture": "linear_tanh_linear_sigmoid",
+                    "inputs": "flattened_normalized_history_without_static_attributes",
+                    "hidden_size": hp.learned_gate_hidden_size,
+                    "target_complex_fraction": hp.learned_gate_target_complex_fraction,
+                    "parameter_count": sum(p.numel() for p in model.router.parameters()),
+                    "training": "joint_with_both_experts",
+                    "mixing": "softplus_of_gate_weighted_raw_expert_outputs",
+                    "regularization_weight": hp.routing_weight,
+                }
+            resolved["model_implementation"] = {
+                "architecture": config.model.complex_expert,
+                "backend": "portable_pytorch_sequential" if config.model.complex_expert in
+                    {"pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"} else "pytorch",
+                "complex_expert_parameters": sum(p.numel() for p in model.complex_expert.parameters()),
+            }
+            if config.model.complex_expert in {"mamba2", "mamba3"}:
+                resolved["model_implementation"].update(
+                    implementation_version=1, state_size=config.model.mamba_state_size,
+                    head_dim=config.model.mamba_head_dim,
+                    mimo_rank=config.model.mamba3_mimo_rank if config.model.complex_expert == "mamba3" else 1,
+                    groups=1, expansion=2,
+                    paper="https://arxiv.org/abs/2603.15569" if config.model.complex_expert == "mamba3"
+                          else "https://arxiv.org/abs/2405.21060",
+                )
             if config.benchmark.mode != "none" and config.benchmark.target == "daily_max":
                 model.physics_available = False
             if config.strategy.approach == "no_routing":
                 parameter_count = sum(
                     item.numel() for item in (
-                        *model.complex_expert.parameters(), model.raw_response, model.raw_recession
+                        *model.complex_expert.parameters(), *model.physics_parameters()
                     )
                 )
             else:
                 parameter_count = sum(item.numel() for item in model.parameters() if item.requires_grad)
-            _train(model, data.train, config, seed, device, progress_callback,
+            def training_progress(fraction, message):
+                if progress_callback:
+                    # Reserve the final fifth of each seed for inference.
+                    start = seed_index / len(hp.seeds)
+                    progress_callback(start + .8 * (fraction - start), message)
+
+            _train(model, data.train, config, seed, device, training_progress if progress_callback else None,
                    cancellation_token, traces, seed_index, len(config.hyperparameters.seeds),
                    data.feature_names)
             if _cancelled(cancellation_token): break
             model.eval()
             with torch.no_grad():
+                if model.state_pinn is not None:
+                    resolved["physics_contract"]["state_scales"] = model.state_pinn.state_scale.cpu().tolist()
+                    parameter_fits = {}
+                    for split in (data.train, data.test):
+                        for basin in dict.fromkeys(split.basin_ids):
+                            if basin in parameter_fits:
+                                continue
+                            index = split.basin_ids.index(basin)
+                            values = model.state_pinn.physical_parameters(
+                                split.inputs[index:index + 1].to(device),
+                                split.static_inputs[index:index + 1].to(device))[0].cpu().tolist()
+                            parameter_fits[basin] = {spec[0]: value for spec, value in zip(model.state_pinn.specs, values)}
+                    resolved.setdefault("physics_parameter_fits", []).append({"seed": seed, "basins": parameter_fits})
                 stacking_weight = None
                 if config.strategy.approach == "stacking":
                     validation_inputs = data.validation.inputs.to(device)
@@ -1402,36 +1754,87 @@ def run_regional_experiment(
                     ).fit(data.train.inputs.to(device), data.train.static_inputs.to(device))
                     assert detector.threshold is not None
                     ood_thresholds.append(float(detector.threshold.cpu()))
-                if config.forecast.mode == "rolling":
-                    predictions.extend(_rolling_test_predictions(
-                        model, data, config, seed, device,
-                        stacking_weight=stacking_weight, ood_detector=detector,
-                        complexity_estimates=complexity_estimates,
-                    ))
-                else:
-                    output, ood_score = _predict_with_approach(
-                        model, data.test.inputs.to(device), data.test.static_inputs.to(device),
-                        config.strategy.approach, stacking_weight=stacking_weight,
-                        ood_detector=detector,
-                        routing_features=(data.test.routing_features.to(device)
-                                          if data.test.routing_features is not None else None),
+                calibration = None
+                original_test = {}
+                evaluation_start = .8
+                if budget_enabled:
+                    evaluation_start = .9
+
+                    def calibration_progress(fraction, message):
+                        if progress_callback:
+                            progress_callback(
+                                (seed_index + .8 + .1 * fraction) / len(hp.seeds),
+                                f"Seed {seed}: {message}",
+                            )
+
+                    original_threshold = float(model.router.threshold)
+                    calibration = _calibrate_routing_budget(
+                        model, data, config, seed, device, original_threshold,
+                        progress_callback=calibration_progress, cancellation_token=cancellation_token,
                     )
-                    predicted = output.discharge.squeeze(-1).cpu() * data.discharge_scale
-                    if data.test.routing_features is not None and config.strategy.approach in routed_approaches:
-                        complexity_estimates.append(data.test.routing_features)
-                    observed = data.test.targets * data.discharge_scale
-                    residual = model.physics_residual(
-                        output.discharge, data.test.physical_inputs.to(device)
-                    ).square().cpu()
-                    for index in range(len(predicted)):
-                        predictions.append(PredictionRecord(
-                            seed, data.test.basin_ids[index], data.test.target_dates[index],
-                            float(observed[index]), float(predicted[index]),
-                            float(output.complex_weight[index].cpu()), float(residual[index]) if getattr(model, "physics_available", False) else float("nan"),
-                            float(ood_score[index].cpu()),
-                            float(detector.threshold.cpu()) if detector is not None else float("nan"),
-                            data.test.target_dates[index] - timedelta(days=1), 1,
-                        ))
+                    if calibration is None:
+                        break
+                    model.router.threshold.fill_(calibration["selected"]["threshold"])
+                seed_predictions = {}
+                seed_complexity_estimates: list[torch.Tensor] = []
+                for level_index, level in enumerate(noise_levels):
+                    if _cancelled(cancellation_token):
+                        break
+
+                    def evaluation_progress(fraction, message):
+                        if progress_callback:
+                            progress_callback(
+                                (seed_index + evaluation_start
+                                 + (1 - evaluation_start) * (level_index + fraction) / len(noise_levels))
+                                / len(hp.seeds),
+                                f"Evaluating seed {seed}: inference noise {level:g}"
+                                + (f" — {message}" if message else ""),
+                            )
+
+                    evaluation_progress(0., "")
+                    if _cancelled(cancellation_token):
+                        break
+                    evaluation_data = noisy_test_data(data, level, seed, estimator=estimator,
+                                                       batch_size=hp.batch_size)
+                    rows = _test_predictions(model, evaluation_data, config, seed, device,
+                                             stacking_weight, detector,
+                                             seed_complexity_estimates if level == reference_level else [],
+                                             progress_callback=evaluation_progress,
+                                             cancellation_token=cancellation_token)
+                    if _cancelled(cancellation_token):
+                        break
+                    if calibration is not None and level in budget_levels:
+                        selected_threshold = calibration["selected"]["threshold"]
+                        if selected_threshold == original_threshold:
+                            original_test[level] = rows
+                        else:
+                            model.router.threshold.fill_(original_threshold)
+                            try:
+                                original_test[level] = _test_predictions(
+                                    model, evaluation_data, config, seed, device, None, None, [],
+                                    compute_physics=False, cancellation_token=cancellation_token,
+                                )
+                            finally:
+                                model.router.threshold.fill_(selected_threshold)
+                        if _cancelled(cancellation_token):
+                            break
+                    seed_predictions[level] = rows
+                    evaluation_progress(1., "complete")
+                if len(seed_predictions) == len(noise_levels):
+                    if calibration is not None:
+                        calibration["test"] = {
+                            "selected": _routing_budget_scores(
+                                *(seed_predictions[level] for level in budget_levels), hp.routing_budget_loss_pct,
+                            ),
+                            "original": _routing_budget_scores(
+                                *(original_test[level] for level in budget_levels), hp.routing_budget_loss_pct,
+                            ),
+                        }
+                        routing_calibrations.append(calibration)
+                    for level, rows in seed_predictions.items():
+                        predictions_by_noise[level].extend(rows)
+                    predictions.extend(seed_predictions[reference_level])
+                    complexity_estimates.extend(seed_complexity_estimates)
         except Exception as error:
             failures.append(f"seed {seed}: {error}")
     per_basin: dict[str, dict[str, float]] = {}
@@ -1465,8 +1868,12 @@ def run_regional_experiment(
                 "stacking_calibration_scope": "pooled_target_validation",
             })
     else: aggregate, routing = {}, {}
-    routing["complexity_method"] = hp.complexity_method
+    routing["complexity_method"] = "none" if config.strategy.approach == "learned_gate" else hp.complexity_method
     routing["complexity_routing_active"] = uses_complexity
+    routing["learned_gate_active"] = config.strategy.approach == "learned_gate"
+    if config.strategy.approach == "learned_gate":
+        routing["routing_method"] = "learned"
+        routing["learned_gate_parameters"] = resolved.get("learned_gate", {}).get("parameter_count", 0)
     if complexity_estimates:
         estimates = torch.cat(complexity_estimates)
         valid = estimates[:, 1] > 0
@@ -1474,6 +1881,15 @@ def run_regional_experiment(
         routing["mean_complexity_score"] = float(estimates[:, 0].mean())
     from .serialization import json_safe
     resolved["fitted_diagnostics"] = json_safe(routing)
+    if budget_enabled:
+        resolved["routing_calibration"] = json_safe({
+            "objective": "maximize_clean_validation_mean_catchment_kge",
+            "max_relative_kge_loss_pct": hp.routing_budget_loss_pct,
+            "noise_level": hp.routing_budget_noise_level,
+            "validation_noise_seed_offset": 1300010,
+            "training_percentile": hp.complexity_percentile,
+            "seeds": routing_calibrations,
+        })
     extremes = []
     drought_details = {}
     if config.extremes.mode == "statistical":
@@ -1573,6 +1989,28 @@ def run_regional_experiment(
             result.forecast_metrics[str(lead)] = {
                 "samples": len(rows), "nse": nse, "kge": kge, "rmse_mm_day": rmse,
             }
+    result.inference_noise_predictions = predictions_by_noise
+    report = noise_evaluation(predictions_by_noise, reference_level)
+    result.inference_noise_evaluation = report
+    # Headline discharge scores are means of separately computed level metrics.
+    # Event/physics diagnostics and default predictions use the reference level.
+    summaries = report["summary"]
+    result.aggregate_metrics.update(summaries["aggregate"].get("mean", {}))
+    for basin, values in summaries["per_basin"].items():
+        result.per_basin_metrics[basin].update(values.get("mean", {}))
+    for lead, values in result.forecast_metrics.items():
+        values.update(summaries["by_lead_day"][lead].get("mean", {}))
+    resolved["inference_noise"] = {
+        "reference_level": reference_level,
+        "levels": noise_levels,
+        "affected_features": [name for name in data.feature_names
+                              if name not in {"day_sin", "day_cos"} and not name.endswith("_available")],
+        "distribution": report["distribution"], "units": report["units"],
+        "headline_discharge_metrics": "mean_across_noise_levels",
+        "event_and_physics_diagnostics": "reference_level",
+        "noise_seed_offset": 300007,
+    }
+    result.runtime_seconds = time.perf_counter() - started
     return result
 
 
@@ -1596,6 +2034,21 @@ def write_result_artifacts(result: ExperimentResult, directory: str | Path | Non
                              "rmse_mm_day":values["rmse_mm_day"]})
     config_path.write_text(json.dumps(result.resolved_config, indent=2, allow_nan=False), encoding="utf-8")
     drought_files = {}
+    if result.inference_noise_evaluation:
+        from .serialization import json_safe
+        path = root / "inference_noise_evaluation.json"
+        path.write_text(json.dumps(json_safe(result.inference_noise_evaluation), indent=2, allow_nan=False), encoding="utf-8")
+        drought_files["inference_noise_evaluation"] = str(path)
+    if result.inference_noise_predictions:
+        path = root / "inference_noise_predictions.csv"
+        with path.open("w", newline="", encoding="utf-8") as target:
+            columns = ["inference_noise", *PredictionRecord.__dataclass_fields__]
+            writer = csv.DictWriter(target, fieldnames=columns)
+            writer.writeheader()
+            for level, rows in sorted(result.inference_noise_predictions.items()):
+                for item in rows:
+                    writer.writerow({"inference_noise": level, **asdict(item)})
+        drought_files["inference_noise_predictions"] = str(path)
     if "benchmark_manifest" in result.resolved_config:
         benchmark_path = root / "benchmark_manifest.json"
         benchmark_path.write_text(json.dumps(result.resolved_config["benchmark_manifest"], indent=2, allow_nan=False), encoding="utf-8")

@@ -34,6 +34,23 @@ def _dates() -> DateSplitConfig:
                            DateRange("2001-02-13", "2001-03-01"))
 
 
+def test_lightmamba_config_roundtrip_and_width_validation():
+    from dataclasses import asdict
+    from complexity_ensemble.configuration import config_from_mapping
+
+    config = RegionalExperimentConfig(
+        ".", BasinScopeConfig(("target",)), _dates(),
+        ModelArchitectureConfig(complex_expert="lightmamba"),
+    )
+    restored = config_from_mapping(asdict(config))
+    restored.validate()
+    assert restored.model == config.model
+    for width in (0, 1, 7):
+        invalid = replace(config, model=replace(config.model, mamba_hidden_size=width))
+        with pytest.raises(ValueError, match="positive even integer"):
+            invalid.validate()
+
+
 @pytest.mark.parametrize("scope", ["targets_only", "all_basins", "exclude_targets"])
 @pytest.mark.parametrize("gap", ["train", "validation", "test", "continuity"])
 def test_regional_data_skips_basins_without_required_windows(scope, gap):
@@ -583,7 +600,7 @@ def test_regional_catalog_does_not_require_optional_annual_landcover(tmp_path):
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS is unavailable")
-@pytest.mark.parametrize("complex_expert", ["mlp", "pinnmamba", "mamba"])
+@pytest.mark.parametrize("complex_expert", ["mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"])
 @pytest.mark.parametrize("approach", [
     "soft_routing", "hard_routing", "distillation", "no_routing",
     "static_50_50", "ood_fallback", "stacking",

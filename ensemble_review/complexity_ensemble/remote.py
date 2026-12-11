@@ -84,15 +84,27 @@ class RemoteExecutor:
             return ExperimentResult([], {}, {}, {}, {}, [], [], resolved, cancelled=True)
         run_id = job["result"]["run_id"]
         run = self.request("GET", f"/runs/{run_id}")
-        rows, offset = [], 0
-        while True:
-            page = self.request("GET", f"/runs/{run_id}/predictions?" + urlencode({"offset": offset, "limit": 10000}))
-            rows.extend(_prediction(row) for row in page["items"])
-            offset += len(page["items"])
-            if offset >= page["total"]:
-                break
-            if not page["items"]:
-                raise RuntimeError("Remote predictions pagination made no progress")
+        def fetch_predictions(level=None):
+            rows, offset = [], 0
+            while True:
+                query = {"offset": offset, "limit": 10000}
+                if level is not None:
+                    query["inference_noise"] = level
+                page = self.request("GET", f"/runs/{run_id}/predictions?" + urlencode(query))
+                rows.extend(_prediction(row) for row in page["items"])
+                offset += len(page["items"])
+                if offset >= page["total"]:
+                    return rows
+                if not page["items"]:
+                    raise RuntimeError("Remote predictions pagination made no progress")
+
+        rows = fetch_predictions()
+        report = run.get("inference_noise_evaluation", {})
+        noise_predictions = {
+            item["noise_level"]: rows if item["noise_level"] == report["reference_level"]
+            else fetch_predictions(item["noise_level"])
+            for item in report.get("levels", [])
+        }
         resolved = run["config"] | {"data_root": str(config.data_root),
                                      "api_run_id": run_id, "dataset_id": self.dataset_id,
                                      "requested_config": run.get("requested_config")}
@@ -100,7 +112,9 @@ class RemoteExecutor:
                                 run["routing_diagnostics"], run["loss_traces"], run["extreme_events"],
                                 run["failures"], resolved, run["parameter_count"], run["runtime_seconds"],
                                 run["cancelled"], forecast_metrics=run["forecast_metrics"],
-                                drought_details=run.get("drought_details", {}))
+                                drought_details=run.get("drought_details", {}),
+                                inference_noise_evaluation=report,
+                                inference_noise_predictions=noise_predictions)
 
     def episodes(self, result, basin, event_days, limit):
         run_id = result.resolved_config["api_run_id"]

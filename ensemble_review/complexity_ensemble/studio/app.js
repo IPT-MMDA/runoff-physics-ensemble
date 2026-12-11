@@ -1,4 +1,4 @@
-import { allPages, hanzeMetricDefinitions, hanzePerformance, floodMetricDefinitions, floodPerformance, floodScoreText, floodScoreColor, basinAvailability, basinCompatibilityLoaded, coerce, configureBafuTask, automaticBafuRequest, finite, format, meanByDate, pretty, runName, runOptionLabel, terminal, useBenchmarkCoverage } from "./core.js";
+import { routingControlEnabled, noiseMetricRows, allPages, hanzeMetricDefinitions, hanzePerformance, floodMetricDefinitions, floodPerformance, floodScoreText, floodScoreColor, basinAvailability, basinCompatibilityLoaded, coerce, configureBafuTask, automaticBafuRequest, finite, format, meanByDate, pretty, runName, runOptionLabel, terminal, useBenchmarkCoverage } from "./core.js";
 import { BasinAtlas, chart } from "./charts.js?v=fixed-sky-blue-1";
 import { HydropowerView } from "./hydropower.js";
 import { KanCaseStudyView } from "./kan-case-study.js";
@@ -54,13 +54,20 @@ function setOptions(node, values, previous = node.value) { node.replaceChildren(
 function resolve(schema) { return schema?.$ref ? state.bootstrap.schema.$defs[schema.$ref.split("/").at(-1)] : schema; }
 function schemaFor(section) { return resolve(resolve(state.bootstrap.schema.properties.config).properties[section]); }
 const choices = {
-  complex_expert: ["pinnmamba", "mamba", "mlp", "lstm"], simple_expert: ["rbf", "fourier"],
-  approach: ["soft_routing", "hard_routing", "distillation", "no_routing", "static_50_50", "ood_fallback", "stacking", "persistence", "seasonal_climatology"],
+  complex_expert: ["pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba", "mlp", "lstm"], simple_expert: ["rbf", "fourier"],
+  approach: ["soft_routing", "hard_routing", "learned_gate", "distillation", "no_routing", "static_50_50", "ood_fallback", "stacking", "persistence", "seasonal_climatology"],
   device: ["cpu", "cuda", "mps", "auto"], mode: [],
   definition: ["automatic_q95", "absolute", "quantile"],
-  drought_definition: ["seasonal_quantile", "q347"], drought_smoothing: ["trailing", "centered"], name: ["linear_reservoir"],
+  drought_definition: ["seasonal_quantile", "q347"], drought_smoothing: ["trailing", "centered"], name: ["linear_reservoir", "hbv", "gr4j_cemaneige"],
 };
 const hints = {
+  approach: "MoE / learned gate trains a neural gate jointly with both experts. The gate sees the normalized history window and replaces the complexity score.",
+  learned_gate_hidden_size: "MoE only: hidden units in the Linear → Tanh → Linear → Sigmoid gate (default 32).",
+  learned_gate_target_complex_fraction: "MoE only: soft target for average complex-expert usage (default 0.5). Routing weight controls this regularizer; 0 disables it. This does not fix individual routing weights.",
+  mamba_state_size: "Mamba-2/3 only: state size per head channel (compact default 16). Mamba-3 needs at least 4. Both use a portable sequential PyTorch backend.",
+  mamba_head_dim: "Mamba-2/3 only: channels per SSM head (default 8). Must divide twice the hidden width.",
+  mamba3_mimo_rank: "Mamba-3 only: 1 selects SISO; larger values enable internal MIMO, e.g. 4. This does not change the number of forecast targets.",
+  mamba_hidden_size: "Hidden width for the Mamba family. LightMamba requires an even width; for Mamba-2/3, twice this width must be divisible by the head dimension.",
   expected_evaluation_fingerprint: "Optional: pin the cohort and evaluation task after preflight. A changed target, date coverage, threshold or forecast policy then stops execution before training.",
   strict_cohort: "Require the checked cohort to remain usable. Run automatically excludes unusable BAFU stations first, then fixes the remaining cohort for training. Manual checks report all exclusions.",
   drought_definition: "Drought task only. Training-fitted seasonal percentile of seven-day mean flow, or a fixed Q347 estimate from raw daily flow.",
@@ -71,6 +78,10 @@ const hints = {
   seeds: "Comma-separated random seeds, e.g. 0, 1, 2.", mlp_widths: "Hidden layer widths, separated by commas.",
   routing_context_length: "Historical days used to estimate catchment complexity.", sequence_length: "Days of input history for each prediction.",
   complexity_method: "Morse routing or a history-based complexity estimator.", physics_weight: "Weight of the physics constraint in training.",
+  inference_noise_levels: "Comma-separated levels, e.g. 0.0, 0.1, 0.2 (default: 0.0). At prediction time, add Gaussian noise to observed dynamic inputs in training standard deviations. Train once per seed; report mean, median and each level. Calendar, static attributes and scoring targets stay fixed.",
+  routing_budget_loss_pct: "Hard routing only. Maximum relative KGE loss on validation, in percent. Enter 5 for a 5% cap or leave blank to disable.",
+  routing_budget_noise_level: "Gaussian noise standard deviation in training feature standard deviations. Enter 0.5 for half a standard deviation.",
+  routing_budget_percentiles: "Comma-separated cutoff candidates from training scores. The original percentile is always included.",
   training_noise: "Observation noise applied during training.", horizon_days: "Forecast length for rolling multi-day hindcasts.",
 };
 function field(parent, key, value, schema, path, bindings, customOptions) {
@@ -78,7 +89,7 @@ function field(parent, key, value, schema, path, bindings, customOptions) {
   const type = base.type || (Array.isArray(value) ? "array" : typeof value);
   const label = el("label", { class: "field" }, el("span", { text: pretty(key) }));
   let input; const opts = customOptions || base.enum || choices[key];
-  if (opts?.length) { input = el("select"); input.append(...opts.map(v => option(v, pretty(v)))); input.value = value ?? ""; }
+  if (opts?.length) { input = el("select"); input.append(...opts.map(v => option(v, key === "approach" && v === "learned_gate" ? "MoE / learned gate" : pretty(v)))); input.value = value ?? ""; }
   else if (type === "boolean") { input = el("input", { type: "checkbox", checked: Boolean(value) }); label.classList.add("check"); }
   else if (type === "array") { input = el("input", { type: "text", value: (value || []).join(", "), spellcheck: false }); label.classList.add("field-full"); }
   else if (type === "object") { input = el("textarea", { value: JSON.stringify(value ?? {}), rows: 2, spellcheck: false }); label.classList.add("field-full"); }
@@ -96,7 +107,7 @@ function section(title, number, open = false) {
 function renderConfig() {
   state.bindings = []; state.flagBindings = []; $("#configuration").replaceChildren();
   const essential = section("Model & learning", "01", true);
-  for (const [group, keys] of [["strategy", ["approach", "epochs"]], ["model", ["complex_expert", "simple_expert"]], ["hyperparameters", ["sequence_length", "batch_size", "learning_rate", "device"]]]) {
+  for (const [group, keys] of [["strategy", ["approach", "epochs"]], ["model", ["complex_expert", "simple_expert"]], ["hyperparameters", ["sequence_length", "batch_size", "learning_rate", "device", "inference_noise_levels"]]]) {
     for (const key of keys) field(essential, key, state.config[group][key], schemaFor(group).properties[key], [group, key], state.bindings, key === "device" ? state.capabilities.device_choices : undefined);
   }
   const benchmark = section("BAFU benchmark", "02", true);
@@ -157,11 +168,13 @@ function renderConfig() {
   }
   const remaining = {
     strategy: ["approach", "epochs"], model: ["complex_expert", "simple_expert"],
-    hyperparameters: ["sequence_length", "batch_size", "learning_rate", "device"],
+    hyperparameters: ["sequence_length", "batch_size", "learning_rate", "device", "inference_noise_levels"],
   };
   let n = 4;
   for (const [group, title] of [["hyperparameters", "Routing & hyperparameters"], ["model", "Model architecture"], ["strategy", "Training phases"], ["physics", "Physics"], ["extremes", "Extreme events"], ["forecast", "Forecasting"]]) {
     const grid = section(title, String(n++).padStart(2, "0"));
+    if (group === "physics") grid.append(el("p", { class: "field-full field-hint", text:
+      "HBV and GR4J+CemaNeige constrain neural predictions of water stores, routing queues and daily discharge. They use precipitation, temperature and PET; Physics weight controls their loss. Target-day weather is used in the loss and diagnostics, while forecast inputs still end on the preceding day." }));
     if (group === "extremes") grid.append(el("p", { class: "field-full field-hint", text:
       "Drought mode uses HYD-RESPONSES-style definitions with training-fitted thresholds on the experiment's observed discharge. Water-state predictors are optional and selected separately below. Drought day, event and metric CSVs are included in the run archive. Existing event modes keep their original scoring." }));
     for (const [key, schema] of Object.entries(schemaFor(group).properties)) {
@@ -185,6 +198,14 @@ function renderConfig() {
   $("#scope").value = state.config.basins.training_scope;
   $("#data-source").value = state.config.benchmark.mode;
   for (const opt of $("#data-source").options) opt.disabled = opt.value !== "none" && !dataset?.bafu_configured;
+  function updateRoutingControls() {
+    const approach = state.bindings.find(binding => binding.path.join(".") === "strategy.approach")?.input;
+    for (const binding of state.bindings) {
+      if (binding.path[0] === "hyperparameters") binding.input.disabled = !routingControlEnabled(approach?.value, binding.path.at(-1));
+    }
+  }
+  state.bindings.find(binding => binding.path.join(".") === "strategy.approach")?.input.addEventListener("change", updateRoutingControls);
+  updateRoutingControls();
   refreshAvailability();
 }
 function changeSource(mode = $("#data-source").value) {
@@ -234,6 +255,7 @@ function requestBody() {
   if (!state.config) throw new Error("Connect to a server first.");
   const config = readBindings(clone(state.config), state.bindings);
   config.basins.target_basins = [...state.selected]; config.basins.training_scope = $("#scope").value;
+  if (config.strategy.approach !== "hard_routing") delete config.hyperparameters.routing_budget_loss_pct;
   return { dataset_id: $("#dataset").value, config, ...readBindings({}, state.flagBindings), save_to_leaderboard: $("#save-leaderboard").checked };
 }
 function persistDraft() { try { localStorage.setItem("runoff.draft.v1", JSON.stringify(requestBody())); } catch { /* An incomplete field stays editable. */ } }
@@ -523,11 +545,43 @@ async function openRun(id) {
   const basinIds = run.config.basins?.target_basins || Object.keys(run.per_basin_metrics);
   setOptions($("#result-basin"), basinIds);
   setOptions($("#result-lead"), Array.from({ length: run.config.forecast?.mode === "rolling" ? run.config.forecast.horizon_days : 1 }, (_, i) => ({ value: String(i + 1), label: `Day ${i + 1}` })), "1");
+  const report = run.inference_noise_evaluation;
+  const hasNoise = Boolean(report?.levels?.length);
+  $("#result-noise-field").hidden = !hasNoise;
+  setOptions($("#result-noise"), (report?.levels || []).map(row => ({ value: String(row.noise_level), label: String(row.noise_level) })), String(report?.reference_level ?? 0));
+  for (const name of ["inference_noise_evaluation", "inference_noise_predictions"]) document.querySelector(`[data-download="${name}"]`).hidden = !hasNoise;
+  $("#noise-evaluation").hidden = !hasNoise;
+  $("#noise-metrics-note").hidden = !hasNoise;
+  $("#noise-metrics-note").textContent = "Discharge cards: mean of metrics across inference noise levels for this catchment. Per-level scores and medians are below; charts use the selected prediction noise.";
+  if (hasNoise) $("#noise-evaluation-note").textContent = `Levels are Gaussian standard deviations in training-standardized input units. Scores pool seeds within each level, then mean and median weight each level equally. Event, drought, flood and physics diagnostics use noise ${report.reference_level}. The Predictions download uses that reference level; Predictions by noise includes every level.`;
+  const calibration = run.config.routing_calibration;
+  $("#routing-budget").hidden = !calibration;
+  $("#routing-budget-table").replaceChildren();
+  if (calibration) {
+    $("#routing-budget-note").textContent = "Maximum relative KGE loss: " +
+      calibration.max_relative_kge_loss_pct + "% at noise " + calibration.noise_level +
+      ". Cutoffs are selected on validation.";
+    const budgetStatus = (scores) => scores.loss_pct == null ? "Undefined" : scores.meets_budget ? "Met" : "Exceeded";
+    renderTable($("#routing-budget-table"), calibration.seeds.flatMap(seed =>
+      ["selected", "original"].map(policy => ({
+        seed: seed.seed,
+        cutoff: policy === "selected" && seed.status === "no_feasible_threshold" ? "Fallback to original" : pretty(policy),
+        percentile: seed[policy].percentile,
+        validation_clean_kge: seed[policy].clean_kge,
+        validation_loss_pct: seed[policy].loss_pct,
+        validation_budget: budgetStatus(seed[policy]),
+        test_clean_kge: seed.test[policy].clean_kge,
+        test_noisy_kge: seed.test[policy].noisy_kge,
+        test_loss_pct: seed.test[policy].loss_pct,
+        test_budget: budgetStatus(seed.test[policy]),
+      }))
+    ));
+  }
   metricCards($("#metric-cards"), run.aggregate_metrics);
   $("#run-warnings").textContent = [...(run.cancelled ? ["Partial results from a cancelled experiment."] : []), ...run.failures].join("\n"); $("#run-warnings").hidden = !$("#run-warnings").textContent;
   $("#promote-run").disabled = !state.bootstrap.leaderboard_enabled || run.cancelled;
   chart("#losses", Object.entries(run.loss_traces).map(([name, values]) => ({ name: pretty(name), points: values.map((y, x) => ({ x: x + 1, y })) })), { date: false });
-  renderData($("#run-data"), { per_basin_metrics: run.per_basin_metrics, forecast_metrics: run.forecast_metrics, routing: run.routing_diagnostics, config: run.config });
+  renderData($("#run-data"), { per_basin_metrics: run.per_basin_metrics, forecast_metrics: run.forecast_metrics, inference_noise_evaluation: run.inference_noise_evaluation, routing: run.routing_diagnostics, config: run.config });
   renderTable($("#run-data"), run.extreme_events); renderRuns();
   renderFloodPerformance();
   await Promise.all([renderPredictions(), loadFloodMap(run),
@@ -538,9 +592,14 @@ async function renderPredictions() {
   if (!state.run) return;
   const run = state.run, basin = $("#result-basin").value, lead = $("#result-lead").value || "1", version = ++state.resultVersion;
   renderFloodPerformance();
-  const cacheKey = `${run.run_id}/${basin}/${lead}`;
+  const noise = $("#result-noise").value;
+  const noiseQuery = run.inference_noise_evaluation?.levels?.length ? `&inference_noise=${encodeURIComponent(noise)}` : "";
+  $("#noise-evaluation-table").replaceChildren();
+  renderTable($("#noise-evaluation-table"), noiseMetricRows(run.inference_noise_evaluation, basin, lead).map(row =>
+    Object.fromEntries(Object.entries(row).map(([key, value]) => [key, typeof value === "number" ? String(value) : value]))));
+  const cacheKey = `${run.run_id}/${basin}/${lead}/${noise}`;
   for (const id of ["hydrograph", "scatter", "routing"]) { $("#" + id).replaceChildren(el("p", { class: "empty-state", text: "Loading catchment predictions…" })); }
-  const rows = state.predictions.get(cacheKey) || await allPages((offset, limit) => api(`/runs/${encodeURIComponent(run.run_id)}/predictions?basin_id=${encodeURIComponent(basin)}&lead_day=${lead}&offset=${offset}&limit=${limit}`), 10000);
+  const rows = state.predictions.get(cacheKey) || await allPages((offset, limit) => api(`/runs/${encodeURIComponent(run.run_id)}/predictions?basin_id=${encodeURIComponent(basin)}&lead_day=${lead}${noiseQuery}&offset=${offset}&limit=${limit}`), 10000);
   if (version !== state.resultVersion) return;
   // A small LRU bounds browser memory when browsing many catchments.
   if (state.predictions.size >= 8) state.predictions.delete(state.predictions.keys().next().value);
@@ -655,9 +714,10 @@ bind("#reset-config", "click", () => { state.config = clone(state.bootstrap.conf
 bind("#refresh-runs", "click", () => loadRuns()); bind("#more-runs", "click", () => loadRuns(true)); bind("#run-search", "input", renderRuns);
 bind("#result-basin", "change", renderPredictions);
 bind("#result-lead", "change", renderPredictions);
+bind("#result-noise", "change", renderPredictions);
 document.querySelectorAll("[data-download]").forEach(button => button.addEventListener("click", action(async () => {
   if (!state.run) return; const name = button.dataset.download;
-  downloadBlob(await api(`/runs/${encodeURIComponent(state.run.run_id)}/artifacts/${name}`, { download: true }), name === "archive" ? "regional_experiment.zip" : `${name}.${["config", "benchmark_manifest"].includes(name) ? "json" : "csv"}`);
+  downloadBlob(await api(`/runs/${encodeURIComponent(state.run.run_id)}/artifacts/${name}`, { download: true }), name === "archive" ? "regional_experiment.zip" : `${name}.${["config", "benchmark_manifest", "inference_noise_evaluation"].includes(name) ? "json" : "csv"}`);
 })));
 bind("#promote-run", "click", async () => { await api(`/runs/${encodeURIComponent(state.run.run_id)}/save`, { method: "POST" }); notice("Run saved to the shared leaderboard."); });
 bind("#compare-button", "click", async () => {

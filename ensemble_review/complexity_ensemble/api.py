@@ -462,12 +462,13 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
     @router.get("/runs/{run_id}/predictions", response_model=PredictionsResponse)
     def predictions(run_id: str, basin_id: str | None = None, seed: int | None = None,
                     start: date | None = None, end: date | None = None,
+                    inference_noise: float | None = Query(None, ge=0, allow_inf_nan=False),
                     lead_day: int | None = Query(None, ge=1), offset: int = Query(0, ge=0),
                     limit: int = Query(1000, ge=1, le=10000)):
         if start and end and start > end:
             raise ValueError("start must be on or before end")
         items, count = [], 0
-        for row in application.runs.predictions(run_id):
+        for row in application.runs.predictions(run_id, inference_noise):
             if ((basin_id is not None and row.basin_id != basin_id) or
                 (seed is not None and row.seed != seed) or (start and row.target_date < start) or
                 (end and row.target_date > end) or (lead_day and row.lead_day != lead_day)):
@@ -485,7 +486,8 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
     def metrics(run_id: str):
         run = application.runs.get(run_id)
         return json_safe({"aggregate": run.aggregate_metrics, "per_basin": run.per_basin_metrics,
-                          "by_lead_day": run.forecast_metrics, "routing": run.routing_diagnostics})
+                          "by_lead_day": run.forecast_metrics, "routing": run.routing_diagnostics,
+                          "inference_noise_evaluation": run.inference_noise_evaluation})
 
     @router.get("/runs/{run_id}/events")
     def events(run_id: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=1000)):
@@ -512,6 +514,14 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
             try:
                 with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
                     keys = ["predictions", "metrics"]
+                    if application.runs.get(run_id).inference_noise_evaluation:
+                        keys.append("inference_noise_evaluation")
+                        try:
+                            application.runs.artifact(run_id, "inference_noise_predictions")
+                        except KeyError:
+                            pass
+                        else:
+                            keys.append("inference_noise_predictions")
                     if application.runs.get(run_id).config.get("extremes", {}).get("mode") == "drought":
                         keys.extend(("drought_metrics", "drought_days", "drought_events"))
                     for key in keys:
@@ -532,8 +542,10 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
                                 background=BackgroundTask(path.unlink, missing_ok=True))
         if name == "benchmark_manifest":
             return JSONResponse(json_safe(application.runs.get(run_id).config.get("benchmark_manifest", {})))
-        return FileResponse(application.runs.artifact(run_id, name), media_type="text/csv",
-                            filename=f"{name}.csv")
+        suffix = "json" if name == "inference_noise_evaluation" else "csv"
+        media_type = "application/json" if suffix == "json" else "text/csv"
+        return FileResponse(application.runs.artifact(run_id, name), media_type=media_type,
+                            filename=f"{name}.{suffix}")
 
     @router.post("/comparisons")
     def comparison(body: ComparisonRequest):

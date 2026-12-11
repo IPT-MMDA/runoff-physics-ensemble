@@ -29,19 +29,27 @@ Three **Basin-set preset** checkboxes are available in both KAN interfaces:
 | Set 2 · Plessur / Thur / Maggia | 2056, 2078, 2084, 2099, 2102, 2104, 2117, 2243, 2265 | 2063, 2085, 2106, 2119, 2160 | 2185, 2303, 2475 |
 | Set 3 · Emme / Kander / Moesa | 2187, 2352, 2372, 2387, 2418, 2473, 2494, 2602, 2620 | 2203, 2346, 2351, 2481, 2606 | 2155, 2469, 2420 |
 
-Checking a set adds its basins in their assigned roles; unchecking removes that
+Checking one of Sets 1–3 adds its basins in their assigned roles; unchecking removes that
 set's basins. Other checked sets and manual additions remain selected. Applying
 a set corrects any manually assigned conflicting roles for its members. Manual
 cohort edits update the preset checkmarks; partial sets appear unchecked. A preset
 is disabled if any of its basins is unavailable in the selected dataset.
 
-Multiple checked sets **combine into one run**, with pooled source and validation
+Multiple checked small sets **combine into one run**, with pooled source and validation
 cohorts and all selected targets. They do not launch independent experiments.
 To run Set 2 alone, uncheck Set 1 and check Set 2. Presets change only basin roles;
 dates, device, selected models, feature isolation and diversion settings are kept.
 The concrete basin lists are saved in the run configuration as usual. The sets
 use different gauge IDs, but combining them can introduce geographic overlap
 between catchments in different roles.
+
+**Set 4 · Hydropower 50** uses the exact fixed 50-basin pool from the main page,
+with 35 source training, 10 source-validation and 5 prediction targets. Selecting
+it replaces all current basin roles. **Shuffle Set 4** applies a new random
+35/10/5 partition of the same pool; each basin appears in exactly one role, and
+the partition changes on each click. Review the basin lists before running.
+The button is disabled when any pool basin is unavailable. The actual split is
+saved with the run, while dates and model settings stay as configured.
 
 Tick catchment checkboxes under **Source catchments**, **Source-validation
 catchments** and **Target catchments**. Untick a checkbox to remove a catchment.
@@ -126,9 +134,109 @@ metrics and exported values return to CPU.
 
 The request and saved configuration carry `device` (default `auto`). Reports and
 audit exports record both the requested/resolved device and the hardware used by
-each phase. Explicit unavailable devices are rejected before queueing, rather
-than silently changing the training device. An example configuration entry is
+each phase. Explicit unavailable devices are rejected for neural/process runs. Benchmark-only
+runs always resolve to CPU and record the requested device separately. An example configuration entry is
 `"device": "mps"` for an Apple GPU.
+
+## Established hydrological benchmarks
+
+The following opt-in models are available in both KAN interfaces. Choose the
+**source → target** variants for the transfer experiment; local-only options are
+separate diagnostic controls.
+
+| Model ID | Source knowledge | Target calibration |
+|---|---|---|
+| `hbv_source_target` | Source-calibrated HBV donor parameters; transfer selected on source-validation basins | None; frozen |
+| `hbv_source_tuned` | Same source-derived HBV initialization | Only FC, CFMAX and K1, within validation-selected bounds |
+| `gr4j_cemaneige_source_target` | Source-calibrated GR4J/CemaNeige donor parameters; transfer selected on source-validation basins | None; frozen |
+| `gr4j_cemaneige_source_tuned` | Same source-derived GR4J/CemaNeige initialization | Only X1, X3 and Kf, within validation-selected bounds |
+| `hbv_target_target` | None; local-only control | All 14 coefficients |
+| `gr4j_cemaneige_target_target` | None; local-only control | All 4 GR4J + 2 snow coefficients |
+| `climatology_target_target` | None; local-only reference | Calendar-month means; absent months use the overall permitted training mean |
+
+HBV uses a lumped HBV-light structure: snow accumulation/melt/refreezing, soil
+moisture, upper/lower groundwater stores and triangular routing. GR4J uses
+production/routing stores, groundwater exchange and two unit hydrographs, with
+the original CemaNeige snow routine.
+
+**Source calibration:** fit all structural coefficients independently for each
+source basin using its training-period discharge. A donor library is shared
+across the frozen/tuned variants and all observation-budget scenarios for each
+architecture and seed. Neither validation nor target labels enter source fitting.
+
+**Transfer selection:** compare two rules on source-validation basins' separate
+validation-period discharge, giving each basin equal NMSE weight: (1) median
+source coefficients in normalized calibration space, or (2) the nearest source
+donor in standardized training-weather descriptors. Descriptors are mean
+precipitation, temperature, PET, freezing-day fraction and dry-day fraction;
+precipitation/PET means use log1p, and constant source features are ignored.
+This initial regionalization uses training weather only, not static catchment
+attributes or target discharge. Source-validation selects one rule shared by the
+frozen and tuned target variants.
+
+**Limited adaptation:** freeze all but the three listed coefficients. Candidate
+adjustment radii are 0.05, 0.15 and 0.30 of each coefficient's normalized global
+search range, clipped to global bounds. Positive scale coefficients use log space.
+Select the radius by treating source-validation basins as pseudo-targets: adapt
+on their masked training-period labels and score their validation-period labels.
+Monthly-week masking matches the target rule; in first-N mode selection uses the
+smallest default observation budget (or all available labels if fewer remain,
+with at least three required). This selection is performed once, before target
+fitting, and stays fixed across target-specific budgets and scenarios. It is a
+validation-selected restricted adaptation protocol, not unrestricted target
+recalibration. Exported reports include initial/final coefficients, frozen
+coefficients, adjustment bounds and source-validation candidate scores.
+
+**Target evaluation:** the frozen variant never fits target discharge. The tuned
+variant adapts each target independently on exactly the permitted training mask,
+then scores the untouched target test period. Target validation discharge is
+unused. Source and source-validation cohorts are required for transfer variants;
+tuned transfer also needs pseudo-target training labels in source-validation
+basins. Local-only controls need neither source cohort. Continuous weather
+advances all stores through warm-up, unlabelled days, validation and test;
+measured discharge never updates states. All benchmarks run on CPU, ignore the
+KAN diversion switch and do not require PyKAN.
+
+Conceptual-model calibration uses SciPy differential evolution, a seeded
+population search over documented physical bounds, minimizing training MSE
+normalized by training variance. **HBV / GR4J calibration generations**
+(`benchmark_iterations`, default 60) and **population per coefficient**
+(`benchmark_population`, default 6) are independent of neural/teacher epochs.
+Positive scale parameters are searched logarithmically. Reports retain the best
+fit even when the generation limit is reached; inspect `converged`,
+`optimizer_message` and the loss trace before treating a low score as evidence
+against a model. Increase generations/population or repeat seeds if optimization
+remains unresolved. Parameters and status appear in `model_fits` and the visible
+`audit.benchmark_fits`. Source fits, donor descriptors, transfer selection scores
+and the source-validation adaptation dates are saved in `audit.benchmark_transfers`; daily test predictions and per-basin NSE use the ordinary
+case-study export path.
+
+These are independent NumPy implementations of the published **lumped**
+structures, not executions of the HBV-light or airGR software. Both use a single
+snow layer with basin-average weather, and neither includes glacier ice melt,
+reservoir dispatch or interbasin hydropower transfers. CemaNeige uses the original
+non-hysteretic formulation and the mean-temperature USACE rain/snow transition
+(-1 to +3 °C). Its snow-cover threshold uses annualized snowfall from the training
+period's weather only. All conceptual stores and routing queues start empty
+before the configured forcing-only warm-up.
+
+References: [HBV-light (Seibert & Vis, 2012)](https://doi.org/10.5194/hess-16-3315-2012),
+[GR4J (Perrin et al., 2003)](https://doi.org/10.1016/S0022-1694(03)00225-7),
+and [CemaNeige/airGR documentation](https://hydrogr.github.io/airGR/).
+The GR4J routing/runoff is checked against the published
+[HydPy/airGR reference hydrograph](https://hydpy-dev.github.io/hydpy/master/gland_gr4.html#base-example).
+Additional tests cover snow retention/release, routing volume, water availability,
+withheld-label invariance, independent target calibration and cancellation.
+
+For diagnosis, freeze one basin split and compare the transfer variants with tuned KAN,
+process MLP and the existing LSTM. Keep the KAN/MLP diversion setting identical
+when isolating their difference. Then repeat with full target training labels
+(using first-N budgets equal to the available training count, with per-target
+overrides if needed), keeping test dates fixed. A large improvement with full
+labels points to sparse calibration/transfer; poor scores even with full labels
+call for checking forcings, discharge units/areas, timing, human influence and
+missing model processes. Compare per-basin and median NSE alongside the mean;
+a few failing basins can dominate the mean.
 
 ## Optional feature-isolation pipeline
 

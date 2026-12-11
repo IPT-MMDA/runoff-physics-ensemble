@@ -6,9 +6,10 @@ import uuid
 
 from .kan_case_study import (case_study_tab_defaults, COMPARISON_MODELS, StudyCancelled, config_from_dict,
                              prepare_data, run_case_study, save_case_study)
-from .kan_case_study import KAN_COHORT_PRESETS, COHORT_ROLES, apply_cohort_preset, cohort_preset_selected
+from .kan_case_study import KAN_COHORT_PRESETS, COHORT_ROLES, apply_cohort_preset, cohort_preset_selected, shuffle_hydropower_split
 from .kan_coverage import coverage_inventory, planned_usage
 from .devices import DEVICE_CHOICES
+from .kan_benchmarks import BENCHMARK_LABELS
 
 
 def build_case_study_tab(gr, catalog, choices, output_dir, *, executor=None):
@@ -48,7 +49,11 @@ supported. Monthly masking keeps days 1–7, or the first later nonempty seven-d
         gr.Markdown("Tick a set to add its source, validation and target basins; untick it to remove them. "
                     "Multiple checked sets combine into one run, not separate experiments. "
                     "For one split, leave only its checkbox checked. Manual basin edits remain available. "
+                    "Set 4 replaces the selection with the main page’s Hydropower 50 pool: 35 training, "
+                    "10 validation and 5 prediction basins. Shuffle applies a fresh Set 4 split. "
                     "Sets unavailable in the current dataset are disabled.")
+        shuffle = gr.Button("Shuffle Set 4 · 35 / 10 / 5", interactive=set().union(
+            *(KAN_COHORT_PRESETS[3][role] for role in COHORT_ROLES)) <= available)
         for name, label in (("source_basins", "Source catchments · your selection"),
                             ("validation_basins", "Source-validation catchments · your selection"),
                             ("target_basins", "Target catchments · your selection")):
@@ -65,6 +70,13 @@ supported. Monthly masking keeps days 1–7, or the first later nonempty seven-d
 
         def sync_presets(sources, validations, targets):
             return preset_updates(dict(zip(COHORT_ROLES, (sources or [], validations or [], targets or []))))
+
+        def shuffle_set_4(sources, validations, targets):
+            cohorts = shuffle_hydropower_split(dict(zip(COHORT_ROLES,
+                (sources or [], validations or [], targets or []))), available)
+            return [cohorts[role] for role in COHORT_ROLES] + preset_updates(cohorts)
+
+        shuffle.click(shuffle_set_4, inputs=controls[:3], outputs=[*controls[:3], *preset_controls])
 
         def preset_handler(preset_id):
             def update(enabled, sources, validations, targets):
@@ -90,7 +102,7 @@ supported. Monthly masking keeps days 1–7, or the first later nonempty seven-d
         gr.Markdown("Teacher training, target calibration and simulation use this device, independently of the main experiment. "
                     "PyKAN fits on CUDA when selected; MPS uses CPU for spline fitting. "
                     "Symbolic extraction and scoring run on CPU. Auto chooses CUDA, then MPS, then CPU.")
-        model_selector = gr.CheckboxGroup(list(COMPARISON_MODELS), value=list(defaults["selected_models"]),
+        model_selector = gr.CheckboxGroup([(BENCHMARK_LABELS.get(m, m), m) for m in COMPARISON_MODELS], value=list(defaults["selected_models"]),
                                           label="Models to include in this comparison")
         controls.append(model_selector); fields.append("selected_models")
         feature_isolation = gr.Checkbox(value=defaults["feature_isolation"],
@@ -115,6 +127,13 @@ supported. Monthly masking keeps days 1–7, or the first later nonempty seven-d
                     "and x³/abs symbolic functions, with the same KAN size and local calibrated coefficients. "
                     "In legacy first-N mode, budgets are paired by list position across targets; shorter lists retain their last budget. All models use weather-only inputs.")
         gr.Markdown("Monthly masking needs no observation budget. The optional legacy `first_n` policy exposes budget controls instead.")
+        gr.Markdown("**Hydrological benchmarks:** HBV and GR4J + CemaNeige offer source → target frozen and "
+                    "limited-adaptation variants. Source basins supply calibrated parameter sets; source-validation "
+                    "basins select median versus nearest-weather-donor transfer and the adaptation range. Target "
+                    "adaptation fits only three coefficients on permitted training labels; all others stay frozen. "
+                    "Local-only controls remain available separately. All benchmarks run on CPU, use one snow layer "
+                    "and ignore the KAN diversion switch. Fitted parameters, source donors and calibration status "
+                    "appear in the run audit. Benchmark Iterations and Population control conceptual calibration.")
         target_budgets = gr.Dataframe(headers=["Target catchment", "Observation budgets"],
             datatype=["str", "str"], type="array", value=[], interactive=True,
             label="Your target calibration budgets")

@@ -155,3 +155,27 @@ export function hanzePerformance(rows, lead) {
   return { basins, overall: average([...basins.values()].map(scores => Object.fromEntries(
     hanzeMetricDefinitions.map(({ key }) => [key, scores[key].value])))) };
 }
+
+// Preserve backend metrics: summaries average scores, never predictions.
+export function noiseMetricRows(report, basin, lead) {
+  if (!report?.levels?.length) return [];
+  const scopes = [
+    ["All catchments", row => row.aggregate, report.summary?.aggregate],
+    [`Catchment ${basin}`, row => row.per_basin?.[basin], report.summary?.per_basin?.[basin]],
+    [`Day ${lead} · all catchments`, row => row.by_lead_day?.[lead], report.summary?.by_lead_day?.[lead]],
+  ];
+  return scopes.flatMap(([scope, select, summary]) => [
+    ...report.levels.map(row => ({ scope, noise: row.noise_level, ...select(row) })),
+    ...["mean", "median"].filter(stat => summary?.[stat]).map(stat => ({ scope, noise: stat, ...summary[stat] })),
+  ]).filter(row => Object.hasOwn(row, "nse"));
+}
+
+
+export function routingControlEnabled(approach, key) {
+  if (key.startsWith("learned_gate_")) return approach === "learned_gate";
+  if (key.startsWith("routing_budget_")) return approach === "hard_routing";
+  const complexity = new Set(["complexity_method", "complexity_percentile", "gate_temperature",
+    "routing_context_length", "embedding_dim", "embedding_delay", "ph_min_persistence", "ph_score",
+    "lyapunov_theiler_window", "lyapunov_fit_horizon", "lyapunov_min_r2"]);
+  return approach !== "learned_gate" || !complexity.has(key);
+}

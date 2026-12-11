@@ -33,7 +33,7 @@ from .rainfall_replay import (
 from .regional import (
     BasinScopeConfig, CAMELSCHCatalog, CancellationToken, DateRange, DateSplitConfig,
     ExtremeEventConfig, ForecastConfig, HyperparameterConfig, ModelArchitectureConfig,
-    PhysicsModelConfig, RegionalExperimentConfig, TrainingStrategyConfig,
+    PhysicsModelConfig, RegionalExperimentConfig, TrainingStrategyConfig, PHYSICS_MODELS,
 )
 from .result_registry import (
     DEFAULT_RESULTS_DIRECTORY, FILTER_FIELDS, available_values, discover_runs,
@@ -416,6 +416,9 @@ def _config_from_ui_values(
             mamba_hidden_size=int(values[23]), mamba_layers=int(values[24]),
             mamba_feed_forward_size=int(values[25]), rbf_centers=int(values[26]),
             fourier_frequencies=int(values[27]),
+            mamba_state_size=int(values[84]) if len(values) > 84 else 16,
+            mamba_head_dim=int(values[85]) if len(values) > 85 else 8,
+            mamba3_mimo_rank=int(values[86]) if len(values) > 86 else 1,
         ),
         TrainingStrategyConfig(values[6], int(values[9]), int(values[19]),
                                int(values[20]), int(values[21])),
@@ -434,8 +437,13 @@ def _config_from_ui_values(
             lyapunov_theiler_window=int(values[70]) if len(values) > 70 else 30,
             lyapunov_fit_horizon=int(values[71]) if len(values) > 71 else 20,
             lyapunov_min_r2=float(values[72]) if len(values) > 72 else 0.8,
+            learned_gate_hidden_size=int(values[87]) if len(values) > 87 else 32,
+            learned_gate_target_complex_fraction=float(values[88]) if len(values) > 88 else 0.5,
+            inference_noise_levels=tuple(float(v.strip()) for v in values[83].split(",") if v.strip())
+                                   if len(values) > 83 else (0.0,),
         ),
-        PhysicsModelConfig(),
+        PhysicsModelConfig(name=values[36] if len(values) > 36 and values[36] in PHYSICS_MODELS
+                           else "linear_reservoir"),
         ExtremeEventConfig(
             values[28], values[32],
             float(values[33]) if values[33] is not None else None,
@@ -518,8 +526,8 @@ def build_app(
         )
 
     with gr.Blocks(title="Regional hydrology and land assessment platform with heterogeneous ensembles") as app:
-        # Reserve the retired fields' positions in the existing UI adapter;
-        # these are constant internal values, with no controls or training effect.
+        # Keep the existing UI adapter positions; slot zero now carries the
+        # physics selector. The remaining legacy correction slots stay retired.
         retired_physics_slots = [gr.State(None) for _ in range(12)]
         token_state = gr.State(None)
         experiment_state = gr.State(None)
@@ -554,6 +562,7 @@ def build_app(
                 approach=gr.Radio([
                     ("Soft routing","soft_routing"),
                     ("Hard routing","hard_routing"),
+                    ("MoE / learned gate","learned_gate"),
                     ("Distillation","distillation"),
                     ("No routing — complex only","no_routing"),
                     ("Static 50/50 — independently trained","static_50_50"),
@@ -562,13 +571,18 @@ def build_app(
                 ],value="soft_routing",label="Approach")
                 config_info(gr, "approach")
             with gr.Row():
-                complex_expert=gr.Radio([("PINNMamba","pinnmamba"),("Mamba (causal convolution)","mamba"),("MLP","mlp")],value="pinnmamba",label="Complex expert")
+                complex_expert=gr.Radio([("PINNMamba","pinnmamba"),("Mamba (causal convolution)","mamba"),("Mamba-2 (portable)","mamba2"),("Mamba-3 (portable)","mamba3"),("LightMamba (two paths)","lightmamba"),("MLP","mlp")],value="pinnmamba",label="Complex expert")
                 config_info(gr, "complex_expert")
             with gr.Row():
                 simple_expert=gr.Radio([("RBF","rbf"),("Fourier","fourier")],value="rbf",label="Simple expert")
                 config_info(gr, "simple_expert")
             with gr.Row():
-                gr.Dropdown([("Linear reservoir water balance","linear_reservoir")],value="linear_reservoir",label="Physics backbone",interactive=False)
+                physics_backbone = gr.Dropdown([
+                    ("Linear reservoir water balance", "linear_reservoir"),
+                    ("HBV · daily state-equation PINN", "hbv"),
+                    ("GR4J + CemaNeige · daily state-equation PINN", "gr4j_cemaneige"),
+                ], value="linear_reservoir", label="Physics backbone")
+                retired_physics_slots[0] = physics_backbone
                 config_info(gr, "physics_backbone")
         from .kan_case_study_ui import build_case_study_tab
         build_case_study_tab(gr, catalog, choices, results_dir / "kan_case_study", executor=executor)
@@ -757,10 +771,27 @@ def build_app(
                 sequence=gr.Number(30,precision=0,label="Sequence length"); seeds=gr.Textbox("0",label="Seeds")
                 epochs=gr.Number(20,precision=0,label="Epochs"); batch=gr.Number(64,precision=0,label="Batch size")
                 learning_rate=gr.Number(1e-3,label="Learning rate"); noise=gr.Number(0.0,label="Training noise")
+            inference_noise=gr.Textbox("0.0", label="Inference noise levels",
+                info="Comma-separated levels, e.g. 0.0,0.1,0.2. Gaussian noise in training standard deviations; models train once. Metrics show the mean plus per-level results and median.")
             with gr.Row():
                 percentile=gr.Number(80,label="Complexity percentile"); temperature=gr.Number(.15,label="Gate temperature")
                 physics_weight=gr.Number(.05,label="Physics weight"); interface_weight=gr.Number(.05,label="Interface weight")
                 routing_weight=gr.Number(.2,label="Routing weight"); compute_weight=gr.Number(0,label="Compute weight")
+            with gr.Row(visible=False) as learned_gate_settings:
+                learned_gate_hidden=gr.Number(32, precision=0, minimum=1, label="Learned gate hidden size")
+                learned_gate_target=gr.Number(0.5, minimum=0, maximum=1,
+                    label="Learned gate target complex fraction",
+                    info="Soft balancing target used by Routing weight. Set Routing weight to 0 to disable balancing.")
+            approach.change(
+                lambda mode, method: (
+                    gr.update(visible=mode == "learned_gate"),
+                    gr.update(interactive=mode != "learned_gate"),
+                    gr.update(interactive=mode != "learned_gate"),
+                    gr.update(interactive=mode != "learned_gate"),
+                    gr.update(visible=mode != "learned_gate" and method != "morse")),
+                inputs=[approach, complexity_method],
+                outputs=[learned_gate_settings, complexity_method, percentile, temperature, complexity_settings],
+            )
             device=gr.Radio(list(DEVICE_CHOICES),value="auto",label="Device")
             with gr.Accordion("Approach and architecture controls",open=False):
                 teacher_epochs=gr.Number(120,precision=0,label="Complex-teacher epochs")
@@ -769,6 +800,11 @@ def build_app(
                 mlp_widths=gr.Textbox("64,64",label="MLP widths")
                 mamba_hidden=gr.Number(16,precision=0,label="Mamba hidden size"); mamba_layers=gr.Number(1,precision=0,label="Mamba layers")
                 mamba_ff=gr.Number(64,precision=0,label="Mamba feed-forward size")
+                mamba_state=gr.Number(16,precision=0,label="Mamba-2/3 state size", minimum=1)
+                mamba_head=gr.Number(8,precision=0,label="Mamba-2/3 head dimension", minimum=1,
+                    info="Must divide twice the hidden width. Portable sequential PyTorch backend.")
+                mamba3_rank=gr.Number(1,precision=0,label="Mamba-3 MIMO rank", minimum=1,
+                    info="1 selects SISO; larger values enable MIMO (e.g. 4).")
                 rbf_centers=gr.Number(32,precision=0,label="RBF centers"); fourier_frequencies=gr.Number(32,precision=0,label="Fourier frequencies")
                 ood_quantile=gr.Number(.99,label="OOD training-score quantile")
                 ood_shrinkage=gr.Number(.1,label="OOD covariance shrinkage")
@@ -1538,7 +1574,7 @@ the leaderboard lets you revisit and compare saved runs.
             if run_with_scenario and result.predictions and not result.cancelled:
                 scenario_result = compare_paved_site(result, basin, *scenario_values)
                 message += " Paved-site comparison is ready in the Impact scenario tab."
-            metric_value={"aggregate":result.aggregate_metrics,"per_basin":result.per_basin_metrics,"by_lead_day":result.forecast_metrics,"routing":result.routing_diagnostics,"parameters":result.parameter_count,"runtime_seconds":result.runtime_seconds,"failures":result.failures}
+            metric_value={"inference_noise_evaluation":result.inference_noise_evaluation,"aggregate":result.aggregate_metrics,"per_basin":result.per_basin_metrics,"by_lead_day":result.forecast_metrics,"routing":result.routing_diagnostics,"parameters":result.parameter_count,"runtime_seconds":result.runtime_seconds,"failures":result.failures}
             if config.extremes.mode == "drought":
                 from .hydrology_drought import drought_summary
                 metric_value["drought_lead_macro_means"] = drought_summary(result.extreme_events)
@@ -1571,7 +1607,7 @@ the leaderboard lets you revisit and compare saved runs.
         def refresh_result_views(basin, result):
             return refresh_result(basin, result)[1:]
 
-        inputs=[targets,scope,train_start,train_end,val_start,val_end,test_start,test_end,approach,complex_expert,simple_expert,epochs,sequence,seeds,batch,learning_rate,noise,percentile,temperature,physics_weight,interface_weight,teacher_epochs,distill_epochs,consolidation_epochs,mlp_widths,mamba_hidden,mamba_layers,mamba_ff,rbf_centers,fourier_frequencies,extreme_mode,routing_weight,compute_weight,device,definition,extreme_value,ood_quantile,ood_shrinkage,*retired_physics_slots,use_estreams,estreams_path,estreams_features,use_camels_chem,camels_chem_path,camels_chem_features,forecast_mode,horizon_days,event_types,high_quantile,low_quantile,rise_quantile,minimum_days,pulse_gap_days,minimum_basins,fall_quantile,complexity_method,routing_context,embedding_dim,embedding_delay,ph_min_persistence,ph_score,lyapunov_theiler,lyapunov_horizon,lyapunov_r2,camels_state_features,use_hyd_responses,hyd_responses_path,hyd_responses_features,hyd_responses_static,drought_definition,drought_smoothing,drought_quantile,drought_calendar_window,drought_minimum_days]
+        inputs=[targets,scope,train_start,train_end,val_start,val_end,test_start,test_end,approach,complex_expert,simple_expert,epochs,sequence,seeds,batch,learning_rate,noise,percentile,temperature,physics_weight,interface_weight,teacher_epochs,distill_epochs,consolidation_epochs,mlp_widths,mamba_hidden,mamba_layers,mamba_ff,rbf_centers,fourier_frequencies,extreme_mode,routing_weight,compute_weight,device,definition,extreme_value,ood_quantile,ood_shrinkage,*retired_physics_slots,use_estreams,estreams_path,estreams_features,use_camels_chem,camels_chem_path,camels_chem_features,forecast_mode,horizon_days,event_types,high_quantile,low_quantile,rise_quantile,minimum_days,pulse_gap_days,minimum_basins,fall_quantile,complexity_method,routing_context,embedding_dim,embedding_delay,ph_min_persistence,ph_score,lyapunov_theiler,lyapunov_horizon,lyapunov_r2,camels_state_features,use_hyd_responses,hyd_responses_path,hyd_responses_features,hyd_responses_static,drought_definition,drought_smoothing,drought_quantile,drought_calendar_window,drought_minimum_days,inference_noise,mamba_state,mamba_head,mamba3_rank,learned_gate_hidden,learned_gate_target]
         prepare = run.click(lambda: CancellationToken(), outputs=token_state, queue=False)
         scenario_prepare = run_scenario_experiment.click(
             lambda: (CancellationToken(), True),

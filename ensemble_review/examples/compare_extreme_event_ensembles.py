@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--routing", choices=("morse", "learned"), default="morse")
     parser.add_argument("--simple", choices=("rbf", "fourier"), default="rbf")
-    parser.add_argument("--complex", choices=("mlp", "pinnmamba", "mamba"), default="pinnmamba")
+    parser.add_argument("--complex", choices=("mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"), default="pinnmamba")
     parser.add_argument("--seeds", type=_csv_integers, default=(0, 1, 2))
     parser.add_argument("--quantile", type=float, default=0.95)
     parser.add_argument(

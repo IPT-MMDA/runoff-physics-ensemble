@@ -351,11 +351,11 @@ test('the case study has its own hardware selector and sends its selected device
   assert.equal(view.request().config.device, 'cpu');
 });
 
-test('all fifteen comparison variants have persistent checkboxes and only checked models are submitted', () => {
+test('all twenty-two comparison variants have persistent checkboxes and only checked models are submitted', () => {
   const { view, node } = fixture();
   node('dataset').value = 'ch'; view.basinsDataset = 'ch';
   const labels = node('selected_models').children.filter(n => n.children[0]?.type === 'checkbox');
-  assert.equal(labels.length, 15);
+  assert.equal(labels.length, 22);
   assert.deepEqual(view.request().config.selected_models, ['kan_pure', 'kan_tuned']);
   const source = labels.find(label => label.children[0].value === 'pinnmamba_source_target').children[0];
   source.checked = true; source.listeners.change();
@@ -406,4 +406,90 @@ test('monthly coverage uses retained counts independently of legacy budgets', ()
   assert.equal(usage.readiness, 'Ready');
   row.masked_training_observations = 2;
   assert.match(splitUsage(row, 'target', [], 3, ['kan_tuned']).readiness, /after monthly masking/);
+});
+
+function hydropowerFixture() {
+  const f = presetFixture();
+  const ids = Array.from({ length: 50 }, (_, i) => `h${i}`);
+  f.view.cohortPresets.push({ id: 'set_4', name: 'Hydropower 50',
+    source_basins: ids.slice(0, 35), validation_basins: ids.slice(35, 45), target_basins: ids.slice(45) });
+  f.view.basins.push(...ids.map(basin_id => ({ basin_id, eligible: true })));
+  f.view.buildCohortPresets();
+  return { ...f, ids };
+}
+
+test('Set 4 replaces other selections with exactly 35/10/5 basins and shuffles to a new partition', async () => {
+  const { view, node, ids } = hydropowerFixture();
+  node('device').value = 'cpu';
+  view.applyCohortPreset('set_4', true);
+  assert.deepEqual([...view.cohorts.values()].map(s => s.size), [35, 10, 5]);
+  assert.equal(view.presetCheckboxes.get('set_1').checked, false);
+  const before = view.request().config;
+  // An unchanged Fisher–Yates order must still produce a different role assignment.
+  view.shuffleHydropowerSplit(() => 0.99999);
+  const after = view.request().config;
+  assert.notDeepEqual(new Set(after.target_basins), new Set(before.target_basins));
+  assert.deepEqual([...view.cohorts.values()].map(s => s.size), [35, 10, 5]);
+  const selected = [...view.cohorts.values()].flatMap(s => [...s]);
+  assert.equal(new Set(selected).size, 50);
+  assert.deepEqual(new Set(selected), new Set(ids));
+  assert.equal(view.presetCheckboxes.get('set_4').checked, true);
+  assert.equal(after.device, 'cpu');
+  await view.shuffleButton.listeners.click();
+  assert.deepEqual([...view.cohorts.values()].map(s => s.size), [35, 10, 5]);
+  view.applyCohortPreset('set_4', false);
+  assert.deepEqual([...view.cohorts.values()].map(s => s.size), [0, 0, 0]);
+});
+
+test('Set 4 shuffle refuses an incomplete pool and preserves current selections', () => {
+  const { view } = hydropowerFixture();
+  view.basins.pop(); view.renderRoles();
+  assert.equal(view.shuffleButton.disabled, true);
+  const before = view.request().config;
+  assert.throws(() => view.shuffleHydropowerSplit(), /unavailable/);
+  assert.deepEqual(view.request().config, before);
+});
+
+test('hydrological benchmarks are selectable with target-only coverage and numeric calibration settings', () => {
+  const { view, node } = fixture();
+  node('dataset').value = 'ch'; view.basinsDataset = 'ch';
+  view.models.clear();
+  const choices = node('selected_models').children.filter(n => n.children[0]?.type === 'checkbox');
+  for (const method of ['hbv_target_target', 'gr4j_cemaneige_target_target', 'climatology_target_target']) {
+    const choice = choices.find(label => label.children[0].value === method);
+    assert.ok(choice);
+    choice.children[0].checked = true; choice.children[0].listeners.change();
+  }
+  assert.deepEqual(view.request().config.selected_models,
+    ['hbv_target_target', 'gr4j_cemaneige_target_target', 'climatology_target_target']);
+  const row = { observation_policy: 'monthly_week', training_observations: 365,
+    masked_training_observations: 84, test_observations: 365 };
+  const selected = [...view.models];
+  assert.equal(splitUsage(row, 'source', [3], 3, selected).readiness, 'Not used by selected models');
+  assert.equal(splitUsage(row, 'validation', [3], 3, selected).readiness, 'Not used by selected models');
+  assert.equal(splitUsage(row, 'target', [3], 3, selected).train_used, 84);
+});
+
+test('source-transfer benchmarks serialize frozen and tuned variants and show all three cohort usages', () => {
+  const { view, node } = fixture();
+  node('dataset').value = 'ch'; view.basinsDataset = 'ch'; view.models.clear();
+  const choices = node('selected_models').children.filter(n => n.children[0]?.type === 'checkbox');
+  const methods = ['hbv_source_target', 'hbv_source_tuned', 'gr4j_cemaneige_source_target', 'gr4j_cemaneige_source_tuned'];
+  for (const method of methods) {
+    const input = choices.find(label => label.children[0].value === method).children[0];
+    input.checked = true; input.listeners.change();
+  }
+  assert.deepEqual(view.request().config.selected_models, methods);
+  const row = { observation_policy: 'monthly_week', training_observations: 365,
+    masked_training_observations: 84, validation_observations: 365, test_observations: 365 };
+  assert.equal(splitUsage(row, 'source', [3], 3, methods).train_used, 365);
+  const validation = splitUsage(row, 'validation', [3], 3, methods);
+  assert.equal(validation.train_used, 84); assert.equal(validation.validation_used, 365);
+  assert.equal(splitUsage(row, 'target', [3], 3, methods).train_used, 84);
+  const frozen = ['hbv_source_target', 'gr4j_cemaneige_source_target'];
+  assert.equal(splitUsage(row, 'target', [3], 3, frozen).train_used, 0);
+  assert.equal(splitUsage(row, 'validation', [3], 3, frozen).train_used, 0);
+  assert.equal(splitUsage(row, 'validation', [3], 3, frozen).validation_used, 365);
+  assert.match(splitUsage({ ...row, masked_training_observations: 0 }, 'validation', [3], 3, methods).readiness,
+    /permitted training observations/);
 });

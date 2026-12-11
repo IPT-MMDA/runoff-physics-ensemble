@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .hydrology_data import _parse_date
 from .kan_masking import monthly_week_dates
+from .kan_benchmarks import TRANSFER_BENCHMARK_MODELS
 
 
 @lru_cache(maxsize=2048)
@@ -75,8 +76,9 @@ def planned_usage(row, role, budgets, minimum_source_days, selected_models=None,
     train_used = validation_used = test_used = 0
     issues = []
     needs_sources = feature_isolation or selected_models is None or any(m.startswith("kan_") or "_source_" in m or "_mixed_" in m for m in selected_models)
-    needs_validation = feature_isolation or selected_models is None or any(m.startswith("kan_") for m in selected_models)
-    needs_targets = feature_isolation or selected_models is None or any(m in {"kan_tuned", "kan_complex"} or "_target_target" in m or "_mixed_" in m for m in selected_models)
+    transfer_tuning = selected_models is not None and any(m in TRANSFER_BENCHMARK_MODELS and m.endswith("_tuned") for m in selected_models)
+    needs_validation = feature_isolation or selected_models is None or any(m.startswith("kan_") or m in TRANSFER_BENCHMARK_MODELS for m in selected_models)
+    needs_targets = feature_isolation or selected_models is None or transfer_tuning or any(m in {"kan_tuned", "kan_complex"} or "_target_target" in m or "_mixed_" in m for m in selected_models)
     if (role == "source" and not needs_sources) or (role == "validation" and not needs_validation):
         return {"train_used": 0, "validation_used": 0, "test_used": 0, "readiness": "Not used by selected models"}
     if role == "source":
@@ -85,6 +87,10 @@ def planned_usage(row, role, budgets, minimum_source_days, selected_models=None,
             issues.append(f"Needs {minimum_source_days} training observations; has {train}")
     elif role == "validation":
         validation_used = validation
+        if transfer_tuning:
+            train_used = row.get("masked_training_observations", 0) if row.get("observation_policy") == "monthly_week" else min(train, min(budgets))
+            if train_used < 3:
+                issues.append("Needs 3 permitted training observations for transfer adaptation selection")
         if validation < 3:
             issues.append(f"Needs 3 validation observations; has {validation}")
     elif role == "target":

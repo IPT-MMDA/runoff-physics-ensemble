@@ -35,7 +35,8 @@ def small_config():
         adaptation_epochs=2, teacher_width=3, kan_candidates=1, kan_steps=3,
         kan_hidden=1, max_formula_ops=1000, max_distillation_samples_per_basin=15, device="cpu", selected_models=("kan_pure", "kan_tuned"),
         sequence_length=3, neural_epochs=1, neural_batch_size=128, mlp_widths=(4,),
-        mamba_hidden_size=4, mamba_feed_forward_size=8, lstm_hidden_size=4)
+        mamba_hidden_size=4, mamba_feed_forward_size=8, lstm_hidden_size=4,
+        benchmark_iterations=2, benchmark_population=2)
 
 
 def synthetic_series():
@@ -54,8 +55,8 @@ def synthetic_series():
 
 class ProcessTests(unittest.TestCase):
     def test_cohort_presets_combine_remove_and_preserve_manual_choices(self):
-        self.assertEqual(len(KAN_COHORT_PRESETS), 3)
-        all_ids = [b for preset in KAN_COHORT_PRESETS for role in COHORT_ROLES for b in preset[role]]
+        self.assertEqual(len(KAN_COHORT_PRESETS), 4)
+        all_ids = [b for preset in KAN_COHORT_PRESETS[:3] for role in COHORT_ROLES for b in preset[role]]
         self.assertEqual(len(all_ids), 51)
         self.assertEqual(len(set(all_ids)), 51)
         self.assertEqual(KAN_COHORT_PRESETS[1]["validation_basins"], ["2063", "2085", "2106", "2119", "2160"])
@@ -81,6 +82,30 @@ class ProcessTests(unittest.TestCase):
             apply_cohort_preset("set_3", True, cohorts, available - {"2155"})
         self.assertEqual(case_study_tab_defaults()["source_basins"], KAN_COHORT_PRESETS[0]["source_basins"])
         self.assertEqual(CaseStudyConfig().source_basins, ())
+
+    def test_hydropower_split_matches_main_pool_and_shuffle_changes_roles(self):
+        import random
+        from complexity_ensemble.hydropower_cohort import HYDROPOWER_50_BASINS
+        from complexity_ensemble.kan_case_study import shuffle_hydropower_split
+        available = set(HYDROPOWER_50_BASINS)
+        preset = KAN_COHORT_PRESETS[3]
+        initial = apply_cohort_preset("set_4", True, case_study_tab_defaults(), available)
+        self.assertEqual([len(initial[r]) for r in COHORT_ROLES], [35, 10, 5])
+        for seed in range(10):
+            shuffled = shuffle_hydropower_split(initial, available, rng=random.Random(seed))
+            ids = [b for role in COHORT_ROLES for b in shuffled[role]]
+            self.assertEqual(len(ids), 50)
+            self.assertEqual(set(ids), available)
+            self.assertEqual([len(shuffled[r]) for r in COHORT_ROLES], [35, 10, 5])
+            self.assertTrue(cohort_preset_selected(preset, shuffled))
+            self.assertTrue(any(set(initial[r]) != set(shuffled[r]) for r in COHORT_ROLES))
+        class NoShuffle:
+            def shuffle(self, basins):
+                pass
+        changed = shuffle_hydropower_split(initial, available, rng=NoShuffle())
+        self.assertNotEqual(set(initial["target_basins"]), set(changed["target_basins"]))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            shuffle_hydropower_split(initial, available - {HYDROPOWER_50_BASINS[0]})
 
     def test_diversion_partitions_overflow_conserves_water_and_has_gradients(self):
         raw = [0., -1., 0., math.log(.75/.25), math.log(math.expm1(2.))]
@@ -125,7 +150,7 @@ class ProcessTests(unittest.TestCase):
             replace(small_config(), diversion_enabled="false").validate()
 
     def test_comparison_model_selection_and_required_cohorts(self):
-        self.assertEqual(len(COMPARISON_MODELS), 15)
+        self.assertEqual(len(COMPARISON_MODELS), 22)
         self.assertNotIn("kan_complex", DEFAULT_COMPARISON_MODELS)
         for selection in ((), ("mlp_bad_scope",), ("kan_pure", "kan_pure")):
             with self.assertRaisesRegex(ValueError, "comparison model"):
@@ -536,10 +561,15 @@ class PipelineTests(unittest.TestCase):
         complex_rows = [r for r in result["metrics"] if r["method"] == "kan_complex"]
         self.assertTrue(all(r["local_trainable_parameters"] == 3 for r in complex_rows))
         self.assertTrue(all(r["calibration_first"] == "2001-01-09" for r in complex_rows))
-        self.assertEqual(len(result["model_fits"]), 12)
+        self.assertEqual(len(result["model_fits"]), 19)
         for fitted in result["model_fits"]:
-            expected = ({"source": 22} if fitted["training_scope"] == "source" else
-                        {"target": 3} if fitted["training_scope"] == "target" else {"source": 22, "target": 3})
+            if fitted["method"] in {"hbv_source_target", "gr4j_cemaneige_source_target"}:
+                expected = {"target": 0}
+            elif fitted["training_scope"] == "source_then_target":
+                expected = {"target": 3}
+            else:
+                expected = ({"source": 22} if fitted["training_scope"] == "source" else
+                            {"target": 3} if fitted["training_scope"] == "target" else {"source": 22, "target": 3})
             self.assertEqual(fitted["training_labels"], expected)
             self.assertNotIn("validation", fitted["training_labels"])
         neural_rows = [r for r in result["metrics"] if not r["method"].startswith("kan_")]

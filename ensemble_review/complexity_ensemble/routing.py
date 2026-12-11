@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import math
 
 import torch
 from torch import nn
@@ -47,11 +48,14 @@ class MorseRouter(nn.Module):
             )
         return torch.linalg.vector_norm(gradient, dim=-1)
 
-    @torch.no_grad()
-    def fit(self, reference_inputs: torch.Tensor) -> "MorseRouter":
+    def reference_scores(self, reference_inputs: torch.Tensor) -> torch.Tensor:
         if reference_inputs.ndim != 2 or len(reference_inputs) == 0:
             raise ValueError("reference_inputs must be a non-empty [batch, features] tensor")
-        scores = self.complexity(reference_inputs)
+        return self.complexity(reference_inputs)
+
+    @torch.no_grad()
+    def fit(self, reference_inputs: torch.Tensor) -> "MorseRouter":
+        scores = self.reference_scores(reference_inputs)
         q = self.percentile / 100.0
         threshold = torch.quantile(scores, q)
         q25, q75 = torch.quantile(scores, torch.tensor([0.25, 0.75], device=scores.device))
@@ -83,6 +87,10 @@ class LearnedRouter(nn.Module):
         target_complex_fraction: float = 0.2,
     ) -> None:
         super().__init__()
+        if any(type(value) is not int or value < 1 for value in (input_dim, hidden_dim)):
+            raise ValueError("learned gate input_dim and hidden_dim must be positive integers")
+        if not math.isfinite(target_complex_fraction) or not 0 <= target_complex_fraction <= 1:
+            raise ValueError("learned gate target_complex_fraction must be between 0 and 1")
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.Tanh(),
@@ -149,8 +157,7 @@ class ScoreRouter(nn.Module):
     def complexity(self, features: torch.Tensor) -> torch.Tensor:
         return self._parts(features)[0]
 
-    @torch.no_grad()
-    def fit(self, reference_features: torch.Tensor) -> "ScoreRouter":
+    def reference_scores(self, reference_features: torch.Tensor) -> torch.Tensor:
         scores, confidence = self._parts(reference_features)
         valid = torch.isfinite(scores) & (confidence > 0.0)
         if not bool(valid.any()):
@@ -160,7 +167,11 @@ class ScoreRouter(nn.Module):
             valid = torch.isfinite(scores)
         if not bool(valid.any()):
             raise ValueError("no finite complexity estimates are available to fit the router")
-        scores = scores[valid]
+        return scores[valid]
+
+    @torch.no_grad()
+    def fit(self, reference_features: torch.Tensor) -> "ScoreRouter":
+        scores = self.reference_scores(reference_features)
         threshold = torch.quantile(scores, self.percentile / 100.0)
         q25, q75 = torch.quantile(scores, torch.tensor([0.25, 0.75], device=scores.device))
         self.threshold.copy_(threshold.to(self.threshold))

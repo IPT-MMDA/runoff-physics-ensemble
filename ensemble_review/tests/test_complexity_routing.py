@@ -134,6 +134,22 @@ class ConfigurationTests(unittest.TestCase):
                         if item["props"].get("label") == "Complexity routing method")
         self.assertEqual([choice[1] for choice in selector["props"]["choices"]],
                          ["morse", "ph", "takens", "lyapunov"])
+        approach = next(item for item in components if item["props"].get("label") == "Approach")
+        self.assertIn("learned_gate", [choice[1] for choice in approach["props"]["choices"]])
+        execute = next(fn for fn in app.fns.values()
+                       if getattr(fn.fn, "__name__", "") == "execute"
+                       and any(getattr(component, "label", None) == "Learned gate hidden size"
+                               for component in fn.inputs))
+        replacements = {"Approach": "learned_gate", "Learned gate hidden size": 11,
+                        "Learned gate target complex fraction": .65}
+        values = [replacements.get(getattr(component, "label", None), component.value)
+                  for component in execute.inputs[3:-10]]
+        translated = _config_from_ui_values(".", ["target"], "targets_only", values)
+        translated.validate()
+        self.assertEqual(translated.strategy.approach, "learned_gate")
+        self.assertEqual(translated.hyperparameters.learned_gate_hidden_size, 11)
+        self.assertEqual(translated.hyperparameters.learned_gate_target_complex_fraction, .65)
+        app.close()
 
 
 class RegionalRoutingTests(unittest.TestCase):

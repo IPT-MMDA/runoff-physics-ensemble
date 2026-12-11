@@ -1,0 +1,177 @@
+{
+  "comparison": "test metrics at noise 0.0 versus 0.5",
+  "absolute_change": "abs(metric_0.5 - metric_0.0)",
+  "degradation": "metric_0.0 - metric_0.5 for NSE/KGE; metric_0.5 - metric_0.0 for RMSE",
+  "by_approach": "Mean/median of 250 paired basin-architecture changes; equal weights",
+  "by_architecture": "Mean/median of 50 paired basin changes",
+  "pooled_prediction_summary": "Mean/median of five architecture-level changes in pooled-prediction metrics",
+  "median_definition": "Median of paired changes, not difference of endpoint medians",
+  "complete_runs": 25,
+  "shared_config_fields_checked": [
+    "basins",
+    "dates",
+    "forecast",
+    "physics",
+    "estreams_features",
+    "camels_chem_features",
+    "camels_state_features",
+    "hyd_responses_features",
+    "hyd_responses_static"
+  ],
+  "seeds": [
+    0
+  ],
+  "epochs": 20,
+  "sources": [
+    {
+      "architecture": "pinnmamba",
+      "approach": "hard_routing",
+      "run_id": "20261124T110512Z-66dbf7edc7-778ea2",
+      "source": "artifacts/api/runs/20261124T110512Z-66dbf7edc7-778ea2/run.json"
+    },
+    {
+      "architecture": "pinnmamba",
+      "approach": "static_50_50",
+      "run_id": "20261124T121049Z-707f817a21-e90ab0",
+      "source": "artifacts/api/runs/20261124T121049Z-707f817a21-e90ab0/run.json"
+    },
+    {
+      "architecture": "pinnmamba",
+      "approach": "stacking",
+      "run_id": "20261124T113742Z-a88c5c169e-06244b",
+      "source": "artifacts/api/runs/20261124T113742Z-a88c5c169e-06244b/run.json"
+    },
+    {
+      "architecture": "pinnmamba",
+      "approach": "learned_gate",
+      "run_id": "20261124T124317Z-14aa972c12-24c507",
+      "source": "artifacts/api/runs/20261124T124317Z-14aa972c12-24c507/run.json"
+    },
+    {
+      "architecture": "pinnmamba",
+      "approach": "no_routing",
+      "run_id": "20261124T084522Z-1aa21c53cd-67fa10",
+      "source": "artifacts/api/runs/20261124T084522Z-1aa21c53cd-67fa10/run.json"
+    },
+    {
+      "architecture": "mamba",
+      "approach": "hard_routing",
+      "run_id": "20261124T104028Z-3287aa3c2c-59d769",
+      "source": "artifacts/api/runs/20261124T104028Z-3287aa3c2c-59d769/run.json"
+    },
+    {
+      "architecture": "mamba",
+      "approach": "static_50_50",
+      "run_id": "20261125T091352Z-fac244b038-f1e07b",
+      "source": "artifacts/api/runs/20261125T091352Z-fac244b038-f1e07b/run.json"
+    },
+    {
+      "architecture": "mamba",
+      "approach": "stacking",
+      "run_id": "20261125T081723Z-c405573ba2-e95f47",
+      "source": "artifacts/api/runs/20261125T081723Z-c405573ba2-e95f47/run.json"
+    },
+    {
+      "architecture": "mamba",
+      "approach": "learned_gate",
+      "run_id": "20261125T093907Z-bce9a42b86-9dfdea",
+      "source": "artifacts/api/runs/20261125T093907Z-bce9a42b86-9dfdea/run.json"
+    },
+    {
+      "architecture": "mamba",
+      "approach": "no_routing",
+      "run_id": "20261124T100239Z-a2d2791c89-97f8e7",
+      "source": "artifacts/api/runs/20261124T100239Z-a2d2791c89-97f8e7/run.json"
+    },
+    {
+      "architecture": "mamba2",
+      "approach": "hard_routing",
+      "run_id": "20261124T150923Z-f01099e7aa-090141",
+      "source": "artifacts/api/runs/20261124T150923Z-f01099e7aa-090141/run.json"
+    },
+    {
+      "architecture": "mamba2",
+      "approach": "static_50_50",
+      "run_id": "20261124T212320Z-283b2a7da3-a1aec9",
+      "source": "artifacts/api/runs/20261124T212320Z-283b2a7da3-a1aec9/run.json"
+    },
+    {
+      "architecture": "mamba2",
+      "approach": "stacking",
+      "run_id": "20261124T205744Z-dd2094fce9-09b234",
+      "source": "artifacts/api/runs/20261124T205744Z-dd2094fce9-09b234/run.json"
+    },
+    {
+      "architecture": "mamba2",
+      "approach": "learned_gate",
+      "run_id": "20261124T215617Z-79f056e49d-a5ba2b",
+      "source": "artifacts/api/runs/20261124T215617Z-79f056e49d-a5ba2b/run.json"
+    },
+    {
+      "architecture": "mamba2",
+      "approach": "no_routing",
+      "run_id": "20261124T140202Z-8a3d2475e7-63119e",
+      "source": "artifacts/api/runs/20261124T140202Z-8a3d2475e7-63119e/run.json"
+    },
+    {
+      "architecture": "mamba3",
+      "approach": "hard_routing",
+      "run_id": "20261124T170916Z-4bc8b8c3ed-541ccc",
+      "source": "artifacts/api/runs/20261124T170916Z-4bc8b8c3ed-541ccc/run.json"
+    },
+    {
+      "architecture": "mamba3",
+      "approach": "static_50_50",
+      "run_id": "20261124T175714Z-36ecb5feab-71ca32",
+      "source": "artifacts/api/runs/20261124T175714Z-36ecb5feab-71ca32/run.json"
+    },
+    {
+      "architecture": "mamba3",
+      "approach": "stacking",
+      "run_id": "20261124T193819Z-09fda1c168-cffce6",
+      "source": "artifacts/api/runs/20261124T193819Z-09fda1c168-cffce6/run.json"
+    },
+    {
+      "architecture": "mamba3",
+      "approach": "learned_gate",
+      "run_id": "20261124T202647Z-75d83ea252-c9a196",
+      "source": "artifacts/api/runs/20261124T202647Z-75d83ea252-c9a196/run.json"
+    },
+    {
+      "architecture": "mamba3",
+      "approach": "no_routing",
+      "run_id": "20261124T162832Z-3827ada940-0227c8",
+      "source": "artifacts/api/runs/20261124T162832Z-3827ada940-0227c8/run.json"
+    },
+    {
+      "architecture": "lightmamba",
+      "approach": "hard_routing",
+      "run_id": "20261125T114426Z-57294e9e43-0a341f",
+      "source": "artifacts/api/runs/20261125T114426Z-57294e9e43-0a341f/run.json"
+    },
+    {
+      "architecture": "lightmamba",
+      "approach": "static_50_50",
+      "run_id": "20261125T121929Z-566bbe5ec5-db012d",
+      "source": "artifacts/api/runs/20261125T121929Z-566bbe5ec5-db012d/run.json"
+    },
+    {
+      "architecture": "lightmamba",
+      "approach": "stacking",
+      "run_id": "20261125T132039Z-369441c038-438e2b",
+      "source": "artifacts/api/runs/20261125T132039Z-369441c038-438e2b/run.json"
+    },
+    {
+      "architecture": "lightmamba",
+      "approach": "learned_gate",
+      "run_id": "20261125T101611Z-f435dca627-c3ebeb",
+      "source": "artifacts/api/runs/20261125T101611Z-f435dca627-c3ebeb/run.json"
+    },
+    {
+      "architecture": "lightmamba",
+      "approach": "no_routing",
+      "run_id": "20261125T105337Z-fe3c4a2584-72b798",
+      "source": "artifacts/api/runs/20261125T105337Z-fe3c4a2584-72b798/run.json"
+    }
+  ]
+}

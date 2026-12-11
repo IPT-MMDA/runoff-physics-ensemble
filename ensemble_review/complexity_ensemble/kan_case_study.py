@@ -11,6 +11,7 @@ import io
 import importlib.util
 import json
 import math
+import random
 import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field, replace
@@ -22,6 +23,8 @@ from torch import nn
 
 from .devices import DEVICE_CHOICES, resolve_device
 from .kan_masking import monthly_week_dates
+from .hydropower_cohort import HYDROPOWER_50_BASINS
+from .kan_benchmarks import BENCHMARK_MODELS, TRANSFER_BENCHMARK_MODELS
 
 COMPARISON_MODELS = tuple(
     f"{architecture}_{scope}_target"
@@ -29,6 +32,7 @@ COMPARISON_MODELS = tuple(
 ) + ("kan_pure", "kan_tuned")
 DEFAULT_COMPARISON_MODELS = COMPARISON_MODELS
 COMPARISON_MODELS += tuple(f"mamba_{scope}_target" for scope in ("source", "target", "mixed")) + ("kan_complex",)
+COMPARISON_MODELS += BENCHMARK_MODELS
 BASE_SYMBOLIC_LIBRARY = ("x", "x^2", "tanh")
 COMPLEX_SYMBOLIC_LIBRARY = (*BASE_SYMBOLIC_LIBRARY, "x^3", "abs")
 LOCALLY_CALIBRATED_KAN_MODELS = ("kan_tuned", "kan_complex")
@@ -48,11 +52,18 @@ KAN_COHORT_PRESETS = (
      "source_basins": ["2187", "2352", "2372", "2387", "2418", "2473", "2494", "2602", "2620"],
      "validation_basins": ["2203", "2346", "2351", "2481", "2606"],
      "target_basins": ["2155", "2469", "2420"]},
+    {"id": "set_4", "name": "Set 4 · Hydropower 50 · 35 train / 10 validation / 5 prediction",
+     "source_basins": list(HYDROPOWER_50_BASINS[:35]),
+     "validation_basins": list(HYDROPOWER_50_BASINS[35:45]),
+     "target_basins": list(HYDROPOWER_50_BASINS[45:])},
 )
 
 
 def cohort_preset_selected(preset, cohorts):
     """A checkbox represents a complete, correctly assigned preset, plus any extras."""
+    if preset["id"] == "set_4":
+        return ([len(cohorts[role]) for role in COHORT_ROLES] == [35, 10, 5] and
+                set().union(*(cohorts[role] for role in COHORT_ROLES)) == set(HYDROPOWER_50_BASINS))
     return all(set(preset[role]) <= set(cohorts[role]) and
                all(not (set(preset[role]) & set(cohorts[other])) for other in COHORT_ROLES if other != role)
                for role in COHORT_ROLES)
@@ -67,9 +78,22 @@ def apply_cohort_preset(preset_id, enabled, cohorts, available):
     missing = sorted(members - set(available))
     if enabled and missing:
         raise ValueError("Preset unavailable for this dataset: " + ", ".join(missing))
+    if enabled and preset_id == "set_4":
+        return {role: list(preset[role]) for role in COHORT_ROLES}
     # Move preset gauges out of manually assigned conflicting roles as well.
     return {role: list(dict.fromkeys([b for b in cohorts[role] if b not in members] +
                                     (preset[role] if enabled else []))) for role in COHORT_ROLES}
+
+
+def shuffle_hydropower_split(cohorts, available, *, rng=None):
+    """Replace all roles with a fresh, disjoint 35/10/5 split of the fixed pool."""
+    apply_cohort_preset("set_4", True, cohorts, available)
+    basins = list(HYDROPOWER_50_BASINS)
+    (rng or random.SystemRandom()).shuffle(basins)
+    result = dict(zip(COHORT_ROLES, (basins[:35], basins[35:45], basins[45:])))
+    if all(set(result[role]) == set(cohorts[role]) for role in COHORT_ROLES):
+        result["source_basins"][0], result["target_basins"][0] = result["target_basins"][0], result["source_basins"][0]
+    return result
 
 
 @dataclass(frozen=True)
@@ -113,6 +137,8 @@ class CaseStudyConfig:
     mamba_feed_forward_size: int = 64
     lstm_hidden_size: int = 32
     lstm_layers: int = 1
+    benchmark_iterations: int = 60
+    benchmark_population: int = 6
 
     def validate(self, *, require_cohorts=True):
         if self.observation_policy not in {"monthly_week", "first_n"}:
@@ -126,9 +152,9 @@ class CaseStudyConfig:
         if (not self.selected_models and not self.feature_isolation) or len(set(self.selected_models)) != len(self.selected_models) or set(self.selected_models) - set(COMPARISON_MODELS):
             raise ValueError("Select at least one unique comparison model from the supported variants")
         cohorts = [self.source_basins, self.validation_basins, self.target_basins]
-        required = (self.needs_sources(), self.needs_teacher(), True)
+        required = (self.needs_sources(), self.needs_source_validation(), True)
         if require_cohorts and any((needed and not c) or len(c) != len(set(c)) for c, needed in zip(cohorts, required)):
-            raise ValueError("Choose nonempty required cohorts without duplicates: targets always, sources for source/mixed/KAN models or feature isolation, source-validation for KAN or feature isolation")
+            raise ValueError("Choose nonempty required cohorts without duplicates: targets always, sources for source/mixed/KAN models or feature isolation, source-validation for KAN, conceptual transfer or feature isolation")
         if require_cohorts and any(set(cohorts[i]) & set(cohorts[j]) for i in range(3) for j in range(i)):
             raise ValueError("Source, source-validation and target basins must be disjoint")
         days = [date.fromisoformat(getattr(self, name)) for name in (
@@ -138,7 +164,8 @@ class CaseStudyConfig:
         positive = ("warmup_days", "minimum_source_days", "teacher_epochs", "adaptation_epochs",
                     "teacher_width", "kan_candidates", "kan_steps", "kan_grid", "kan_hidden",
                     "max_formula_ops", "max_distillation_samples_per_basin", "neural_epochs", "sequence_length",
-                    "neural_batch_size", "mamba_hidden_size", "mamba_layers", "mamba_feed_forward_size", "lstm_hidden_size", "lstm_layers")
+                    "neural_batch_size", "mamba_hidden_size", "mamba_layers", "mamba_feed_forward_size", "lstm_hidden_size", "lstm_layers",
+                    "benchmark_iterations", "benchmark_population")
         if any(type(getattr(self, k)) is not int or getattr(self, k) < 1 for k in positive):
             raise ValueError("Step counts, widths, sample limits and warm-up must be positive integers")
         if not self.mlp_widths or any(type(v) is not int or v < 1 for v in self.mlp_widths):
@@ -174,14 +201,18 @@ class CaseStudyConfig:
     def needs_teacher(self):
         return self.needs_kan() or self.feature_isolation
 
+    def needs_source_validation(self):
+        return self.needs_teacher() or any(m in TRANSFER_BENCHMARK_MODELS for m in self.selected_models)
+
     def needs_neural(self):
-        return any(not m.startswith("kan_") for m in self.selected_models)
+        return any(not m.startswith("kan_") and m not in BENCHMARK_MODELS for m in self.selected_models)
 
     def needs_sources(self):
         return self.needs_teacher() or any("_source_" in m or "_mixed_" in m for m in self.selected_models)
 
     def needs_target_labels(self):
-        return self.feature_isolation or any(m in LOCALLY_CALIBRATED_KAN_MODELS or "_target_target" in m or "_mixed_" in m for m in self.selected_models)
+        return self.feature_isolation or any(m in LOCALLY_CALIBRATED_KAN_MODELS or "_target_target" in m or "_mixed_" in m or
+            (m in TRANSFER_BENCHMARK_MODELS and m.endswith("_tuned")) for m in self.selected_models)
 
     def budget_scenarios(self, data=None):
         if self.observation_policy == "monthly_week":
@@ -399,7 +430,7 @@ def prepare_data(config, catalog=None, series_by_basin=None):
     expected = tuple(start + timedelta(days=i) for i in range((end - start).days + 1))
     data = {}
     sources = config.source_basins if config.needs_sources() else ()
-    validations = config.validation_basins if config.needs_teacher() else ()
+    validations = config.validation_basins if config.needs_source_validation() else ()
     for basin in (*sources, *validations, *config.target_basins):
         series = (series_by_basin[basin] if series_by_basin is not None else
                   catalog.load_case_study_series(basin, start, end))
@@ -424,6 +455,9 @@ def prepare_data(config, catalog=None, series_by_basin=None):
             kept = monthly_week_dates(d for d, allowed in zip(dates, masks[0].tolist()) if allowed)
             masks[0] &= torch.tensor([d in kept for d in dates])
         data[basin] = BasinData(dates, forcing, observed, *masks)
+        if basin in validations and any(m in TRANSFER_BENCHMARK_MODELS and m.endswith("_tuned") for m in config.selected_models):
+            from .kan_benchmarks import _selection_mask
+            _selection_mask(data[basin], config)
         if basin in config.source_basins and int(masks[0].sum()) < config.minimum_source_days:
             raise ValueError(f"{basin}: insufficient source training observations")
         if basin in config.validation_basins and int(masks[1].sum()) < 3:
@@ -703,6 +737,7 @@ def _record_comparison(result, config, item, basin, seed, method, scenario, budg
     else:
         scores.update(low_flow_rmse=None, high_flow_rmse=None)
     locally_fitted = (method in LOCALLY_CALIBRATED_KAN_MODELS or
+                      (method in TRANSFER_BENCHMARK_MODELS and method.endswith("_tuned")) or
                       (method.startswith("mlp_process") and method.endswith("_tuned")) or
                       "_target_target" in method or "_mixed_" in method)
     chosen = mask.nonzero().flatten() if locally_fitted else torch.empty(0, dtype=torch.long)
@@ -735,10 +770,17 @@ def _record_comparison(result, config, item, basin, seed, method, scenario, budg
 def run_case_study(config, *, catalog=None, series_by_basin=None, progress=None, cancellation_token=None):
     """Compare selected architecture/scope variants and source-derived KAN laws."""
     from .kan_comparisons import budget_mask, comparison_masks, fit_comparison, predict_comparison, fit_report
+    from .kan_benchmarks import fit_benchmark, fit_source_transfer, predict_transfer
     config.validate()
     token, progress = cancellation_token, progress or (lambda fraction, message: None)
     _check_cancel(token)
-    hardware = case_study_hardware(config.device)
+    benchmark_only = not config.feature_isolation and all(m in BENCHMARK_MODELS for m in config.selected_models)
+    hardware = case_study_hardware("cpu" if benchmark_only else config.device)
+    hardware["requested"] = config.device
+    if benchmark_only:
+        hardware["teacher"] = "not_used"
+    if any(m in BENCHMARK_MODELS for m in config.selected_models):
+        hardware.update(benchmark_calibration="cpu", benchmark_simulation="cpu")
     device = torch.device(hardware["resolved"])
     if config.needs_kan() and importlib.util.find_spec("kan") is None:
         raise ValueError("Selected KAN comparisons require pykan; install the project's kan extra")
@@ -762,6 +804,8 @@ def run_case_study(config, *, catalog=None, series_by_basin=None, progress=None,
         "local_parameter_count": process_parameter_count if config.feature_isolation or any(m in LOCALLY_CALIBRATED_KAN_MODELS for m in config.selected_models) else 0,
         "equations": [], "model_fits": [], "metrics": [], "predictions": [], "traces": {},
         "audit": {"teacher_training_basins": list(config.source_basins) if config.needs_teacher() else [],
+            "source_training_basins": list(config.source_basins) if config.needs_sources() else [],
+            "source_validation_basins": list(config.validation_basins) if config.needs_source_validation() else [],
             "equation_selection_basins": list(config.validation_basins) if config.needs_kan() else [],
             "target_basins": list(config.target_basins), "selected_models": list(methods_to_run),
             "hardware": hardware, "internal_process_teacher_used": config.needs_teacher(),
@@ -776,6 +820,7 @@ def run_case_study(config, *, catalog=None, series_by_basin=None, progress=None,
                                       for b in config.target_basins} if config.observation_policy == "monthly_week" else {},
             "neural_features": ["precipitation", "temperature", "pet", "day_sin", "day_cos"],
             "neural_validation_policy": "Fixed training epochs; no validation/test labels select neural baseline checkpoints.",
+            "benchmark_policy": "Local-only controls or source-donor transfer selected on source-validation basins; tuned transfer adapts only three bounded coefficients on permitted target training labels. Continuous weather-only CPU simulation; no target validation/test-label fitting or KAN diversion component.",
             "coverage": {b: {"forcing_days": len(d.dates), "training_labels": int(d.train.sum()),
                              "validation_labels": int(d.validation.sum()), "test_labels": int(d.test.sum())} for b, d in data.items()},
             "units": "Daily water quantities in mm; temperature in Celsius", "warmup_days": config.warmup_days,
@@ -850,10 +895,51 @@ def run_case_study(config, *, catalog=None, series_by_basin=None, progress=None,
             result["traces"][f"teacher_{seed}" if profile == "standard" else f"teacher_complex_{seed}"] = trace
             completed += 1
         source_fits = {}
+        benchmark_transfers = {}
         for scenario_index, plan in enumerate(scenarios, 1):
             masks = {b: budget_mask(data[b], plan[b]) for b in config.target_basins}
             for method in methods_to_run:
                 _check_cancel(token)
+                if method in BENCHMARK_MODELS:
+                    is_transfer = method in TRANSFER_BENCHMARK_MODELS
+                    if is_transfer:
+                        model = method.split("_source_")[0]
+                        if model not in benchmark_transfers:
+                            progress(completed / units, f"Seed {seed}: calibrating {model} source pool and selecting transfer on source-validation basins")
+                            transfer = fit_source_transfer(model, data, config, seed,
+                                tune=model + "_source_tuned" in methods_to_run, token=token,
+                                progress=lambda message: progress(completed / units, f"Seed {seed}: {message}"))
+                            benchmark_transfers[model] = transfer
+                            result["audit"].setdefault("benchmark_transfers", {})[f"{seed}_{model}"] = transfer
+                    for basin_index, basin in enumerate(config.target_basins):
+                        fit_id = f"{seed}_{method}_{scenario_index}_{basin}"
+                        def benchmark_progress(iteration, loss):
+                            fraction = (basin_index + iteration / config.benchmark_iterations) / len(config.target_basins)
+                            progress((completed + .9 * fraction) / units,
+                                f"Seed {seed}: {method}, target {basin}, calibration {iteration}/{config.benchmark_iterations}, training NMSE {loss:.4f}")
+                        if is_transfer:
+                            prediction, report = predict_transfer(method, benchmark_transfers[model], data[basin],
+                                masks[basin], config, seed, token, benchmark_progress)
+                        else:
+                            prediction, report = fit_benchmark(method, data[basin], masks[basin], config,
+                                                              seed, token, benchmark_progress)
+                        for key in ("training_labels", "training_first", "training_last"):
+                            report[key] = {basin: report[key]}
+                        result["traces"][fit_id] = report.pop("trace", [])
+                        result["model_fits"].append({"fit_id": fit_id, "seed": seed, "method": method,
+                            "scenario": scenario_index, "target_basin": basin,
+                            "target_budget_plan": {} if is_transfer and not method.endswith("_tuned") else {basin: plan[basin]}, **report})
+                        result["audit"].setdefault("benchmark_fits", []).append({
+                            "fit_id": fit_id, "method": method, "target_basin": basin,
+                            **{key: report[key] for key in ("parameters", "converged", "optimizer")},
+                            **{key: report[key] for key in ("training_nmse", "iterations", "optimizer_message") if key in report}})
+                        _record_comparison(result, config, data[basin], basin, seed, method,
+                            scenario_index, plan[basin], masks[basin], prediction,
+                            parameter_count=report["parameter_count"], local_parameter_count=report["parameter_count"], fit_id=fit_id)
+                        result["metrics"][-1]["local_parameters"] = report["parameters"]
+                    completed += 1
+                    progress(completed / units, f"Seed {seed}: completed {method}, scenario {scenario_index}")
+                    continue
                 fitted, fit_id = None, None
                 is_process = method in process_fits
                 independent_target_fit = (config.observation_policy == "monthly_week"

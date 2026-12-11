@@ -19,7 +19,20 @@ const labels = {
   adaptation_epochs: "KAN local calibration epochs",
   neural_epochs: "Neural comparison epochs", neural_batch_size: "Neural batch size",
   sequence_length: "Neural weather history (days)", mlp_widths: "MLP hidden widths",
+  benchmark_iterations: "HBV / GR4J calibration generations",
+  benchmark_population: "HBV / GR4J population per coefficient",
 };
+const benchmarkLabels = {
+  hbv_target_target: "HBV · local-only masked calibration",
+  gr4j_cemaneige_target_target: "GR4J + CemaNeige · local-only masked calibration",
+  climatology_target_target: "Seasonal climatology · local-only monthly means",
+  hbv_source_target: "HBV · source → target · frozen",
+  hbv_source_tuned: "HBV · source → target · limited adaptation",
+  gr4j_cemaneige_source_target: "GR4J + CemaNeige · source → target · frozen",
+  gr4j_cemaneige_source_tuned: "GR4J + CemaNeige · source → target · limited adaptation",
+};
+const isBenchmarkTransfer = method => ["hbv", "gr4j_cemaneige"].some(model =>
+  [model + "_source_target", model + "_source_tuned"].includes(method));
 function node(tag, text, className) {
   const n = document.createElement(tag); if (text != null) n.textContent = text;
   if (className) n.className = className; return n;
@@ -30,14 +43,19 @@ export function splitUsage(row, role, budgets, minimumSourceDays = 3, selectedMo
   let train_used = 0, validation_used = 0, test_used = 0;
   const issues = [];
   const needsSources = featureIsolation || !selectedModels || selectedModels.some(m => m.startsWith("kan_") || m.includes("_source_") || m.includes("_mixed_"));
-  const needsValidation = featureIsolation || !selectedModels || selectedModels.some(m => m.startsWith("kan_"));
-  const needsTargets = featureIsolation || !selectedModels || selectedModels.some(m => ["kan_tuned", "kan_complex"].includes(m) || m.includes("_target_target") || m.includes("_mixed_"));
+  const transferTuning = selectedModels?.some(m => isBenchmarkTransfer(m) && m.endsWith("_tuned"));
+  const needsValidation = featureIsolation || !selectedModels || selectedModels.some(m => m.startsWith("kan_") || isBenchmarkTransfer(m));
+  const needsTargets = featureIsolation || !selectedModels || transferTuning || selectedModels.some(m => ["kan_tuned", "kan_complex"].includes(m) || m.includes("_target_target") || m.includes("_mixed_"));
   if ((role === "source" && !needsSources) || (role === "validation" && !needsValidation)) return { train_used: 0, validation_used: 0, test_used: 0, readiness: "Not used by selected models" };
   if (role === "source") {
     train_used = train;
     if (train < minimumSourceDays) issues.push(`Needs ${minimumSourceDays} training observations; has ${train}`);
   } else if (role === "validation") {
     validation_used = validation;
+    if (transferTuning) {
+      train_used = row.observation_policy === "monthly_week" ? row.masked_training_observations || 0 : Math.min(train, Math.min(...budgets));
+      if (train_used < 3) issues.push("Needs 3 permitted training observations for transfer adaptation selection");
+    }
     if (validation < 3) issues.push(`Needs 3 validation observations; has ${validation}`);
   } else if (role === "target") {
     const monthly = row.observation_policy === "monthly_week";
@@ -134,12 +152,12 @@ export class KanCaseStudyView {
         const group = node("fieldset", null, "kan-cohort-group");
         group.append(node("legend", "Models to include in this comparison"));
         this.models = new Set(value);
-        const available = this.comparisonModels || ["pinnmamba", "mlp", "lstm", "mamba"].flatMap(a => ["source", "target", "mixed"].map(s => `${a}_${s}_target`)).concat(["kan_pure", "kan_tuned", "kan_complex"]);
+        const available = this.comparisonModels || ["pinnmamba", "mlp", "lstm", "mamba"].flatMap(a => ["source", "target", "mixed"].map(s => `${a}_${s}_target`)).concat(["kan_pure", "kan_tuned", "kan_complex"], Object.keys(benchmarkLabels));
         for (const method of available) {
           const label = node("label", null, "kan-cohort-choice"), checkbox = node("input");
           checkbox.type = "checkbox"; checkbox.value = method; checkbox.checked = this.models.has(method);
           checkbox.addEventListener("change", () => { if (checkbox.checked) this.models.add(method); else this.models.delete(method); this.renderCoverage(); });
-          label.append(checkbox, node("span", method)); group.append(label);
+          label.append(checkbox, node("span", benchmarkLabels[method] || method)); group.append(label);
         }
         this.fields.set(key, group); $("#kan-models").append(group); continue;
       }
@@ -202,7 +220,7 @@ export class KanCaseStudyView {
     const parent = $("#kan-cohort-presets"); parent.replaceChildren();
     this.presetCheckboxes.clear();
     if (!this.cohortPresets.length) {
-      parent.append(node("p", "Restart the API server and refresh to load the three basin-set presets.", "field-hint"));
+      parent.append(node("p", "Restart the API server and refresh to load the basin-set presets.", "field-hint"));
       return;
     }
     const group = node("fieldset", null, "kan-cohort-group");
@@ -213,6 +231,13 @@ export class KanCaseStudyView {
       input.addEventListener("change", () => this.action(() => this.applyCohortPreset(preset.id, input.checked)));
       label.append(input, node("span", preset.name)); group.append(label);
       this.presetCheckboxes.set(preset.id, input);
+    }
+    this.shuffleButton = null;
+    if (this.cohortPresets.some(p => p.id === "set_4")) {
+      this.shuffleButton = node("button", "Shuffle Set 4 · 35 / 10 / 5");
+      this.shuffleButton.type = "button";
+      this.shuffleButton.addEventListener("click", () => this.action(() => this.shuffleHydropowerSplit()));
+      group.append(this.shuffleButton);
     }
     parent.append(group); this.updatePresetChecks();
   }
@@ -227,6 +252,13 @@ export class KanCaseStudyView {
       input.title = !ready ? "Wait for catchments to load" : missing.length ? `Unavailable in this dataset: ${missing.join(", ")}` : "";
       input.checked = !input.disabled && [...this.cohorts.keys()].every(role => preset[role].every(b =>
         this.cohorts.get(role).has(b) && [...this.cohorts.keys()].every(other => other === role || !this.cohorts.get(other).has(b))));
+      if (preset.id === "set_4") {
+        const members = new Set([...this.cohorts.keys()].flatMap(role => preset[role]));
+        input.checked = !input.disabled && [...this.cohorts.keys()].every(role =>
+          this.cohorts.get(role).size === preset[role].length && [...this.cohorts.get(role)].every(b => members.has(b) &&
+            [...this.cohorts.keys()].every(other => other === role || !this.cohorts.get(other).has(b))));
+        if (this.shuffleButton) { this.shuffleButton.disabled = input.disabled; this.shuffleButton.title = input.title; }
+      }
     }
   }
 
@@ -237,10 +269,29 @@ export class KanCaseStudyView {
     if (enabled && this.presetCheckboxes.get(id)?.disabled) throw new Error("This basin set is unavailable for the selected dataset.");
     const members = new Set([...this.cohorts.keys()].flatMap(role => preset[role]));
     for (const [role, selected] of this.cohorts) {
+      if (enabled && id === "set_4") selected.clear();
       for (const basin of members) selected.delete(basin);
       if (enabled) for (const basin of preset[role]) selected.add(basin);
     }
     this.renderCohorts(); this.renderCoverage();
+  }
+
+  shuffleHydropowerSplit(random = Math.random) {
+    this.updatePresetChecks();
+    const preset = this.cohortPresets.find(p => p.id === "set_4");
+    if (!preset || this.presetCheckboxes.get("set_4")?.disabled) throw new Error("This basin set is unavailable for the selected dataset.");
+    const basins = [...this.cohorts.keys()].flatMap(role => preset[role]);
+    for (let i = basins.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [basins[i], basins[j]] = [basins[j], basins[i]];
+    }
+    const split = [basins.slice(0, 35), basins.slice(35, 45), basins.slice(45)];
+    if ([...this.cohorts.keys()].every((role, i) => split[i].every(b => this.cohorts.get(role).has(b)) && this.cohorts.get(role).size === split[i].length)) {
+      [split[0][0], split[2][0]] = [split[2][0], split[0][0]];
+    }
+    [...this.cohorts.keys()].forEach((role, i) => { preset[role] = split[i]; });
+    this.applyCohortPreset("set_4", true);
+    $("#kan-status").textContent = "Set 4 shuffled: 35 training, 10 validation, 5 prediction basins. Review the basin selections, then run the case study.";
   }
 
   updateMaskingControls() {
@@ -400,8 +451,8 @@ export class KanCaseStudyView {
     $("#kan-results").hidden = false;
     const runBasins = $("#kan-run-basins");
     runBasins.replaceChildren(...[
-      ["Source training basins", result.audit?.teacher_training_basins ?? result.config.source_basins],
-      ["Source validation basins", result.audit?.teacher_selection_basins ?? result.audit?.equation_selection_basins ?? result.config.validation_basins],
+      ["Source training basins", result.audit?.source_training_basins ?? result.audit?.teacher_training_basins ?? result.config.source_basins],
+      ["Source validation basins", result.audit?.source_validation_basins ?? result.audit?.teacher_selection_basins ?? result.audit?.equation_selection_basins ?? result.config.validation_basins],
     ].map(([label, basins]) => node("div", `${label}: ${basins == null ? "Not recorded" : basins.length ? basins.join(", ") : "None"}`)));
     $("#kan-equations").textContent = result.equations.map(e => `Seed ${e.seed}${e.models ? ` · ${e.models.join(", ")}` : ""}\nF(storage, liquid, pet) = ${e.logit_expression}`).join("\n\n");
     $("#kan-audit").textContent = JSON.stringify({ audit: result.audit, config: result.config, discovery: result.equations }, null, 2);

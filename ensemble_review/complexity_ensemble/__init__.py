@@ -8,6 +8,9 @@ from .camels_ch_chem import (
 from .hydrology import (
     HydrologyPINNMambaExpert,
     HydrologyMambaExpert,
+    HydrologyMamba2Expert,
+    HydrologyMamba3Expert,
+    HydrologyLightMambaExpert,
     LearnedHydrologyMorsePotential,
     RoutedHydrologyModel,
     SingleComplexHydrologyModel,
@@ -30,6 +33,9 @@ from .hydrology_complexity import (
 )
 from .routing import LearnedRouter, MorseRouter, ScoreRouter
 from .mamba import Mamba
+from .mamba2 import Mamba2
+from .mamba3 import Mamba3
+from .lightmamba import LightMamba
 from .pinnmamba import PINNMamba, PINNMambaExpert, evaluate_reaction_pinnmamba
 from .regional import (
     BasinScopeConfig,
@@ -75,6 +81,12 @@ __all__ = [
     "MorseRouter",
     "LyapunovComplexityEstimator",
     "Mamba",
+    "Mamba2",
+    "Mamba3",
+    "HydrologyMamba2Expert",
+    "HydrologyMamba3Expert",
+    "LightMamba",
+    "HydrologyLightMambaExpert",
     "HydrologyMambaExpert",
     "PINNMamba",
     "PINNMambaExpert",

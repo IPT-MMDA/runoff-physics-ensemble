@@ -252,8 +252,8 @@ def run_experiment(
 ) -> list[ExtremeEventRecord]:
     if not 0.0 < quantile < 1.0:
         raise ValueError("quantile must be strictly between zero and one")
-    if not architectures or set(architectures) - {"mlp", "pinnmamba", "mamba"}:
-        raise ValueError("architectures must contain only mlp, pinnmamba, and/or mamba")
+    if not architectures or set(architectures) - {"mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"}:
+        raise ValueError("architectures must contain only mlp, pinnmamba, mamba, mamba2, mamba3, and/or lightmamba")
     if not seeds:
         raise ValueError("at least one seed is required")
     device = resolve_device(device)

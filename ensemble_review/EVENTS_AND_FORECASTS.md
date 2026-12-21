@@ -78,15 +78,10 @@ non-overlapping blocks. An event that crosses a block boundary is therefore
 assessed using predictions from two issue dates, and the next block may use
 newly observed discharge available at that date.
 
-Rolling mode uses **historically observed meteorological and optional predictor
-values** for days after issue, except CAMELS-CH and HYD-RESPONSES water-state
-features, which remain at their issue-day values and availability flags.
-It is therefore a *perfect-weather hindcast* of
-the discharge rollout, not an operational forecast issued without future
-weather information. It reuses the trained one-day model; the model is not
-separately trained for each lead time. To make an operational forecast, supply
-weather forecasts available at each issue date and evaluate the whole
-weather-to-discharge chain by lead time and event.
+Rolling mode holds **weather, optional observed predictors, and availability
+flags** at their issue-day values for subsequent leads. Calendar features
+advance and predicted discharge feeds into the next lead. Each lead reuses the
+trained one-day model.
 
 ## Paved-site runoff and retention scenario
 
@@ -184,10 +179,8 @@ no eligible days. Neither later observations nor forecasts from the next block
 are substituted to fill these windows. Observations after issue are used only
 for verification of the observed target.
 
-Rolling drought evaluation inherits the existing perfect-weather hindcast:
-future weather comes from historical data; selected water-state features
-remain held at issue-day values. This task adds neither weather forecasts nor
-an operational availability model for retrospective predictor products.
+Rolling drought evaluation uses the same issue-day weather and water-state
+values throughout each forecast block.
 
 ### Verification and boundaries
 

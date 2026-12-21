@@ -11,6 +11,10 @@ from torch.nn import functional as F
 
 from .experts import MLPExpert, build_expert
 from .pinnmamba import PINNMamba
+from .mamba import Mamba
+from .mamba2 import Mamba2
+from .mamba3 import Mamba3
+from .lightmamba import LightMamba
 from .hydrology_complexity import HydrologyComplexityEstimator, SCORE_ROUTING_METHODS
 from .routing import LearnedRouter, MorseRouter, ScoreRouter
 
@@ -74,6 +78,8 @@ def hydrology_morse_gradient(
 class HydrologyPINNMambaExpert(nn.Module):
     """Sequence adapter retaining the existing pure-PyTorch PINNMamba core."""
 
+    model_class = PINNMamba
+
     def __init__(
         self,
         feature_count: int,
@@ -90,13 +96,13 @@ class HydrologyPINNMambaExpert(nn.Module):
             nn.Sequential(nn.Linear(static_dim, static_embedding_dim), nn.Tanh())
             if static_dim else None
         )
-        self.model = PINNMamba(
+        self.model = self.model_class(
             in_dim=feature_count + (static_embedding_dim if static_dim else 0),
             out_dim=1,
             hidden_dim=hidden_dim,
             num_layers=num_layers,
             hidden_d_ff=hidden_d_ff,
-            heads=heads,
+            **({"heads": heads} if self.model_class is PINNMamba else {}),
         )
 
     def forward(self, inputs: torch.Tensor, static_inputs: torch.Tensor | None = None) -> torch.Tensor:
@@ -108,6 +114,63 @@ class HydrologyPINNMambaExpert(nn.Module):
             )
             inputs = torch.cat((inputs, context), dim=-1)
         return self.model(inputs)[:, -1]
+
+
+class HydrologyMambaExpert(HydrologyPINNMambaExpert):
+    """Classical Mamba-1 with causal convolution and regional static context."""
+
+    model_class = Mamba
+
+
+class HydrologyMamba2Expert(HydrologyPINNMambaExpert):
+    """Portable Mamba-2 with the same static-context/last-token adapter."""
+
+    model_class = Mamba2
+
+    def __init__(self, feature_count: int, *, hidden_dim: int = 16,
+                 num_layers: int = 1, hidden_d_ff: int = 64, static_dim: int = 0,
+                 static_embedding_dim: int = 8, d_state: int = 16,
+                 head_dim: int = 8, **model_kwargs) -> None:
+        nn.Module.__init__(self)
+        self.static_embedding = (nn.Sequential(nn.Linear(static_dim, static_embedding_dim), nn.Tanh())
+                                 if static_dim else None)
+        self.model = self.model_class(
+            feature_count + (static_embedding_dim if static_dim else 0),
+            hidden_dim=hidden_dim, num_layers=num_layers, hidden_d_ff=hidden_d_ff,
+            d_state=d_state, head_dim=head_dim, **model_kwargs)
+
+
+class HydrologyMamba3Expert(HydrologyMamba2Expert):
+    """Portable Mamba-3, including optional internal MIMO rank."""
+
+    model_class = Mamba3
+
+
+class HydrologyLightMambaExpert(nn.Module):
+    """Multi-path Mamba with history normalization and separate static context."""
+
+    def __init__(self, feature_count: int, *, hidden_dim: int = 16,
+                 num_layers: int = 1, hidden_d_ff: int = 64, static_dim: int = 0,
+                 static_embedding_dim: int = 8, num_paths: int = 2) -> None:
+        super().__init__()
+        self.static_dim = static_dim
+        self.static_embedding = (
+            nn.Sequential(nn.Linear(static_dim, static_embedding_dim), nn.Tanh())
+            if static_dim else None
+        )
+        self.model = LightMamba(
+            feature_count, hidden_dim=hidden_dim, num_layers=num_layers,
+            hidden_d_ff=hidden_d_ff, num_paths=num_paths,
+            context_dim=static_embedding_dim if static_dim else 0,
+        )
+
+    def forward(self, inputs: torch.Tensor, static_inputs: torch.Tensor | None = None) -> torch.Tensor:
+        context = None
+        if self.static_embedding is not None:
+            if static_inputs is None or static_inputs.shape != (inputs.shape[0], self.static_dim):
+                raise ValueError(f"static_inputs must have shape [batch, {self.static_dim}]")
+            context = self.static_embedding(static_inputs)
+        return self.model(inputs, context)
 
 
 class LearnedHydrologyMorsePotential(nn.Module):
@@ -238,9 +301,17 @@ def build_hydrology_complex_expert(
         )
     if kind == "lstm":
         return HydrologyLSTMExpert(feature_count, static_dim=static_dim, **kwargs)
+    if kind == "mamba":
+        return HydrologyMambaExpert(feature_count, static_dim=static_dim, **kwargs)
+    if kind == "mamba2":
+        return HydrologyMamba2Expert(feature_count, static_dim=static_dim, **kwargs)
+    if kind == "mamba3":
+        return HydrologyMamba3Expert(feature_count, static_dim=static_dim, **kwargs)
+    if kind == "lightmamba":
+        return HydrologyLightMambaExpert(feature_count, static_dim=static_dim, **kwargs)
     if kind == "pinnmamba":
         return HydrologyPINNMambaExpert(feature_count, static_dim=static_dim, **kwargs)
-    raise ValueError("complex_kind must be 'mlp' or 'pinnmamba'")
+    raise ValueError("complex_kind must be mlp, pinnmamba, mamba, mamba2, mamba3, lightmamba, or lstm")
 
 
 class _HydrologyModelBase(nn.Module):
@@ -251,6 +322,28 @@ class _HydrologyModelBase(nn.Module):
         self.register_buffer("discharge_scale", torch.as_tensor(discharge_scale).reshape(()).float())
         self.raw_response = nn.Parameter(torch.tensor(0.0))
         self.raw_recession = nn.Parameter(torch.tensor(-2.0))
+        self.physics_name = "linear_reservoir"
+        self.state_pinn = None
+
+    def configure_physics(self, name: str, static_dim: int = 0) -> None:
+        if name == "linear_reservoir":
+            self.state_pinn = None
+            self.physics_name = name
+            self.raw_response.requires_grad_(True)
+            self.raw_recession.requires_grad_(True)
+            return
+        from .physics_pinn import HydrologyStatePINN
+        if not {"precipitation", "temperature", "pet"}.issubset(self.feature_names):
+            raise ValueError("HBV/GR4J PINN losses require precipitation, temperature and pet")
+        self.state_pinn = HydrologyStatePINN(name, len(self.feature_names), static_dim).to(
+            device=self.discharge_scale.device, dtype=self.discharge_scale.dtype)
+        self.physics_name = name
+        self.raw_response.requires_grad_(False)
+        self.raw_recession.requires_grad_(False)
+
+    def physics_parameters(self):
+        return (self.state_pinn.parameters() if self.state_pinn is not None
+                else iter((self.raw_response, self.raw_recession)))
 
     def _positive_discharge(self, raw: torch.Tensor) -> torch.Tensor:
         return F.softplus(raw)
@@ -258,9 +351,18 @@ class _HydrologyModelBase(nn.Module):
     def reservoir_parameters(self) -> tuple[torch.Tensor, torch.Tensor]:
         return 2.0 * torch.sigmoid(self.raw_response), torch.sigmoid(self.raw_recession)
 
-    def physics_residual(self, prediction: torch.Tensor, physical_inputs: torch.Tensor) -> torch.Tensor:
+    def physics_residual(self, prediction: torch.Tensor, physical_inputs: torch.Tensor, *,
+                         normalized_inputs: torch.Tensor | None = None,
+                         static_inputs: torch.Tensor | None = None,
+                         physics_weather: torch.Tensor | None = None,
+                         physics_snow_threshold: torch.Tensor | None = None) -> torch.Tensor:
         if not self.physics_available:
             return prediction.squeeze(-1) * 0
+        if self.state_pinn is not None:
+            if normalized_inputs is None or physics_weather is None:
+                raise ValueError("State PINN residuals require normalized_inputs and aligned physics_weather")
+            return self.state_pinn(prediction, normalized_inputs, physics_weather,
+                                   self.discharge_scale, static_inputs, physics_snow_threshold)
         precipitation = physical_inputs[:, -1, self.feature_names.index("precipitation")]
         pet = physical_inputs[:, -1, self.feature_names.index("pet")]
         previous_flow = physical_inputs[:, -1, self.feature_names.index("previous_discharge")]
@@ -290,6 +392,8 @@ class RoutedHydrologyModel(_HydrologyModelBase):
         learned_morse_potential: LearnedHydrologyMorsePotential | None = None,
         static_dim: int = 0,
         complexity_estimator: HydrologyComplexityEstimator | None = None,
+        learned_gate_hidden_dim: int = 32,
+        learned_gate_target_complex_fraction: float | None = None,
     ) -> None:
         super().__init__(discharge_scale, feature_names)
         feature_count = len(feature_names)
@@ -321,7 +425,9 @@ class RoutedHydrologyModel(_HydrologyModelBase):
             )
         elif routing == "learned":
             self.router = LearnedRouter(
-                flat_dim, target_complex_fraction=1.0 - complexity_percentile / 100.0
+                flat_dim, hidden_dim=learned_gate_hidden_dim,
+                target_complex_fraction=(1.0 - complexity_percentile / 100.0
+                    if learned_gate_target_complex_fraction is None else learned_gate_target_complex_fraction),
             )
         elif routing == "learned_morse":
             if learned_morse_potential is None:
@@ -394,6 +500,8 @@ class RoutedHydrologyModel(_HydrologyModelBase):
         routing_weight: float = 0.05,
         compute_weight: float = 0.0,
         static_inputs: torch.Tensor | None = None,
+        physics_weather: torch.Tensor | None = None,
+        physics_snow_threshold: torch.Tensor | None = None,
     ) -> HydrologyLosses:
         routed = self(
             inputs, routing_features=routing_features, return_details=True,
@@ -401,7 +509,10 @@ class RoutedHydrologyModel(_HydrologyModelBase):
         )
         assert isinstance(routed, HydrologyRoutedOutput)
         data = (routed.discharge.squeeze(-1) - targets).square().mean()
-        physics = self.physics_residual(routed.discharge, physical_inputs).square().mean()
+        physics = self.physics_residual(
+            routed.discharge, physical_inputs, normalized_inputs=inputs, static_inputs=static_inputs,
+            physics_weather=physics_weather, physics_snow_threshold=physics_snow_threshold,
+        ).square().mean()
         transition = 4.0 * routed.complex_weight * (1.0 - routed.complex_weight)
         interface = (transition * (routed.simple_raw - routed.complex_raw).square().squeeze(-1)).mean()
         router_features = self._router_features(inputs, routing_features)

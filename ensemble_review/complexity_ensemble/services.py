@@ -116,23 +116,48 @@ class RunRepository:
     def artifact(self, run_id, name):
         names = {"predictions": "predictions.csv", "metrics": "metrics.csv",
                  "archive": "regional_experiment.zip",
+                 "inference_noise_evaluation": "inference_noise_evaluation.json",
+                 "inference_noise_predictions": "inference_noise_predictions.csv",
                  "drought_metrics": "drought_metrics.csv", "drought_days": "drought_days.csv",
                  "drought_events": "drought_events.csv", "benchmark_manifest": "benchmark_manifest.json", "flood_metrics": "flood_metrics.csv"}
-        if name not in names:
+        filename = names.get(name)
+        if filename is None and re.fullmatch(r"checkpoint_seed_-?[0-9]+", name):
+            filename = f"{name}.pt"
+        if filename is None:
             raise KeyError("artifact not found")
         folder = self.get(run_id).path.resolve()
-        path = (folder / names[name]).resolve()
+        path = (folder / filename).resolve()
         if path.parent != folder or not path.is_file():
             raise KeyError("artifact not found")
         return path
 
-    def predictions(self, run_id):
-        with self.artifact(run_id, "predictions").open(newline="", encoding="utf-8") as f:
+    def predictions(self, run_id, inference_noise=None):
+        name = "predictions"
+        if inference_noise is not None:
+            report = self.get(run_id).inference_noise_evaluation
+            levels = [row["noise_level"] for row in report.get("levels", [])]
+            if inference_noise not in levels:
+                raise ValueError("inference noise level is not available for this run")
+            if inference_noise != report["reference_level"]:
+                name = "inference_noise_predictions"
+        with self.artifact(run_id, name).open(newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
+                if name == "inference_noise_predictions" and float(row["inference_noise"]) != inference_noise:
+                    continue
                 yield _prediction(row)
 
     def result(self, run_id):
         run = self.get(run_id)
+        noise_predictions = {}
+        if run.inference_noise_evaluation:
+            try:
+                path = self.artifact(run_id, "inference_noise_predictions")
+            except KeyError:
+                pass
+            else:
+                with path.open(newline="", encoding="utf-8") as source:
+                    for row in csv.DictReader(source):
+                        noise_predictions.setdefault(float(row["inference_noise"]), []).append(_prediction(row))
         return ExperimentResult(
             predictions=list(self.predictions(run_id)), aggregate_metrics=run.aggregate_metrics,
             per_basin_metrics=run.per_basin_metrics, routing_diagnostics=run.routing_diagnostics,
@@ -142,6 +167,8 @@ class RunRepository:
             forecast_metrics=run.forecast_metrics,
             drought_details=run.drought_details,
             hanze_details=run.hanze_details,
+            inference_noise_evaluation=run.inference_noise_evaluation,
+            inference_noise_predictions=noise_predictions,
         )
 
 
@@ -154,6 +181,7 @@ def result_summary(run):
                       "aggregate_metrics": run.aggregate_metrics,
                       "per_basin_metrics": run.per_basin_metrics,
                       "forecast_metrics": run.forecast_metrics,
+                      "inference_noise_evaluation": run.inference_noise_evaluation,
                       "drought_details": run.drought_details,
                       "routing_diagnostics": run.routing_diagnostics, "loss_traces": run.loss_traces,
                       "extreme_events": run.extreme_events, "flood_summary": flood_summary(run.extreme_events), "drought_summary": drought_summary(run.extreme_events),
@@ -216,13 +244,17 @@ def prepare_replay(result, catalog, basin, episode, *, event_days=14, executor=N
     cfg = result.resolved_config
     context = int(cfg.get("hyperparameters", {}).get("sequence_length", 30))
     first = date.fromisoformat(str(episode))
-    series = catalog.load_series(basin, first - timedelta(days=context),
+    forecast = cfg.get("forecast", {})
+    persist_observations = cfg.get("rolling_observations") == "issue_day_persistence"
+    lookback = max(context, int(forecast.get("horizon_days", 1))) if persist_observations else context
+    series = catalog.load_series(basin, first - timedelta(days=lookback),
                                  first + timedelta(days=event_days - 1))
     extras = tuple(name for name in cfg.get("feature_names", ()) if name not in {
         "precipitation", "temperature", "pet", "previous_discharge", "day_sin", "day_cos"})
     return make_replay(series, rows, first, context_days=context, event_days=event_days,
                        extra_features=extras, static_feature_count=len(cfg.get("static_feature_names", ())),
-                       forecast_mode=cfg.get("forecast", {}).get("mode", "one_day"))
+                       forecast_mode=forecast.get("mode", "one_day"),
+                       persist_observations=persist_observations)
 
 
 def evaluate_scenario(result, catalog, basin, setup, *, executor=None):

@@ -8,11 +8,12 @@ version = "0.1.0"
 description = "Morse-routed heterogeneous ensembles for PINNs and neural differential equations"
 license = { text = "Proprietary. All rights reserved. Any use requires prior written notice and express written permission; commercial use requires a separate prior written agreement. See the repository LICENSE." }
 requires-python = ">=3.10"
-dependencies = ["matplotlib", "numpy", "torch", "gradio>=6,<7", "plotly", "pandas", "geopandas"]
+dependencies = ["matplotlib", "numpy", "scipy>=1.12", "torch", "gradio>=6,<7", "plotly", "pandas", "geopandas"]
 
 [project.scripts]
 complexity-ensemble-app = "complexity_ensemble.app:main"
 complexity-ensemble-run = "complexity_ensemble.regional_cli:main"
+complexity-ensemble-mamba-benchmark = "complexity_ensemble.mamba_benchmark:main"
 complexity-ensemble-api = "complexity_ensemble.api:main"
 complexity-ensemble-worker = "complexity_ensemble.worker:main"
 complexity-ensemble-studio = "complexity_ensemble.studio_server:main"

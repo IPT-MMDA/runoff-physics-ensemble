@@ -87,11 +87,9 @@ Monthly source partitions are read once for the whole selected station cohort.
 This version does not add BAFU W/WT as optional predictors.
 
 One-day inputs stop on the preceding day. Rolling mode recursively substitutes
-predicted discharge after issue time. Combined rolling runs retain the existing
-perfect-weather historical-meteorology assumption and issue-held water states;
-they are hindcasts, not operational weather forecasts. BAFU-only rolling uses
-hydrological history and known calendar features, with no weather driver.
-Static and retrospective predictors do not have a new operational release model.
+predicted discharge after issue time. Combined rolling runs hold weather and
+water-state predictors at their issue-day values. BAFU-only rolling uses
+hydrological history and known calendar features.
 
 Keep the same cohort, dates, sequence length, thresholds and forecast setup for
 architecture comparisons. Keep input budgets and tuning budgets comparable.

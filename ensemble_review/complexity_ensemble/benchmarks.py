@@ -26,7 +26,7 @@ class BenchmarkConfig:
 def profiles():
     return [
         {'id': 'bafu_forecast_v1', 'runnable': True,
-         'description': 'BAFU discharge forecasts with drought or high-flow verification. Drought thresholds use training observations; verified flood return levels apply only to high flow. Combined rolling runs are perfect-weather hindcasts.',
+         'description': 'BAFU discharge forecasts with drought or high-flow verification. Drought thresholds use training observations. Verified flood return levels apply only to high flow. Combined rolling runs carry forward issue-day predictors.',
          'published_reproduction': False},
         {'id': 'swiss_probabilistic_lstm_2026', 'runnable': False,
          'title': 'The need for uncertainty: why probabilistic LSTMs are key to improving flood predictions and enabling learned warning rules',
@@ -213,6 +213,8 @@ def manifest(config, data, series, provenance):
         'forecast': asdict(config.forecast), 'thresholds': thresholds, 'threshold_source': threshold_source,
         'verifier': 'high_flow_one_to_one_v1',
         'observations': [(b, d, observed[b][d]) for b, d in zip(data.test.basin_ids, data.test.target_dates)]}
+    if config.forecast.mode == 'rolling':
+        evaluation['rolling_observations'] = 'issue_day_persistence'
     coverage = {}
     if config.extremes.mode == 'drought':
         from .hydrology_drought import VERIFICATION
@@ -233,7 +235,7 @@ def manifest(config, data, series, provenance):
         'physics_available': config.benchmark.mode != 'bafu_only' and config.benchmark.target == 'daily_mean',
         'forecast_interpretation': ('one-day forecast using preceding observations' if config.forecast.mode == 'one_day'
                                     else 'autoregressive discharge forecast without weather inputs' if config.benchmark.mode == 'bafu_only'
-                                    else 'perfect-weather hindcast; historical future meteorology'),
+                                    else 'autoregressive discharge forecast with issue-day predictors held constant'),
         'provenance': {k: v for k, v in provenance.items() if k != 'training_static_attributes'}, 'evaluation': {k: v for k, v in evaluation.items() if k != 'observations'}}
     if config.extremes.mode == 'drought':
         report['drought_coverage'] = coverage

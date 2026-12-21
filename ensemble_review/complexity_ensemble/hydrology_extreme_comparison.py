@@ -74,8 +74,8 @@ class ExtremeComparisonConfig:
             raise ValueError("distillation requires the fixed 'morse' router")
         if self.simple_kind not in {"rbf", "fourier"}:
             raise ValueError("simple_kind must be 'rbf' or 'fourier'")
-        if self.complex_kind not in {"mlp", "pinnmamba"}:
-            raise ValueError("complex_kind must be 'mlp' or 'pinnmamba'")
+        if self.complex_kind not in {"mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"}:
+            raise ValueError("complex_kind must be mlp, pinnmamba, mamba, mamba2, mamba3, or lightmamba")
         if not self.seeds:
             raise ValueError("at least one seed is required")
         if not 0.0 < self.threshold_quantile < 1.0:

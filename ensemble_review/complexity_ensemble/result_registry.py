@@ -39,6 +39,9 @@ FILTER_FIELDS: tuple[tuple[str, str], ...] = (
     ("hyperparameters.batch_size", "Batch size"),
     ("hyperparameters.learning_rate", "Learning rate"),
     ("hyperparameters.training_noise", "Training noise"),
+    ("hyperparameters.inference_noise_levels", "Inference noise levels"),
+    ("hyperparameters.learned_gate_hidden_size", "Learned gate hidden size"),
+    ("hyperparameters.learned_gate_target_complex_fraction", "Learned gate target complex fraction"),
     ("extremes.mode", "Extreme-event mode"),
     ("extremes.drought_definition", "Drought threshold"),
     ("extremes.drought_smoothing", "Drought smoothing"),
@@ -116,6 +119,7 @@ class SavedRun:
     forecast_metrics: dict[str, dict[str, float | int]] = field(default_factory=dict)
     drought_details: dict[str, list[dict[str, object]]] = field(default_factory=dict)
     hanze_details: dict[str, object] = field(default_factory=dict)
+    inference_noise_evaluation: dict[str, object] = field(default_factory=dict)
 
     def value(self, field: str) -> str:
         return display_value(_nested(self.config, field))
@@ -168,6 +172,7 @@ def save_run(result: ExperimentResult, directory: str | Path = DEFAULT_RESULTS_D
             "forecast_metrics": result.forecast_metrics,
             "drought_details": result.drought_details,
             "hanze_details": result.hanze_details,
+            "inference_noise_evaluation": result.inference_noise_evaluation,
             "failures": result.failures,
             "parameter_count": result.parameter_count,
             "runtime_seconds": result.runtime_seconds,
@@ -207,6 +212,7 @@ def load_run(path: str | Path) -> SavedRun:
         {str(key): dict(value) for key, value in payload.get("forecast_metrics", {}).items()},
         {str(key): list(value) for key, value in payload.get("drought_details", {}).items()},
         dict(payload.get("hanze_details", {})),
+        dict(payload.get("inference_noise_evaluation", {})),
     )
 
 

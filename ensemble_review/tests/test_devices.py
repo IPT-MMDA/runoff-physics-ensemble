@@ -83,3 +83,15 @@ def test_observation_noise_stays_on_device_and_only_changes_dynamic_features(dev
     assert noisy.device.type == device.type
     assert torch.count_nonzero(noisy[..., 0]) > 0
     assert torch.count_nonzero(noisy[..., 1]) == 0
+
+
+@pytest.mark.parametrize("architecture,rank", [("mamba2", 1), ("mamba3", 1), ("mamba3", 4)])
+def test_new_mamba_backbones_support_available_devices(device, architecture, rank):
+    from complexity_ensemble.hydrology import build_hydrology_complex_expert
+    kwargs = {"mimo_rank": rank} if architecture == "mamba3" else {}
+    model = build_hydrology_complex_expert(architecture, 5, 6, kwargs).to(device)
+    output = model(torch.randn(2, 5, 6, device=device))
+    output.square().mean().backward()
+    assert output.device.type == device.type
+    assert torch.isfinite(output).all()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())

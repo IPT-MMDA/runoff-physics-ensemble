@@ -125,6 +125,33 @@ class APITests(unittest.TestCase):
                 self.assertEqual(run.config["hyperparameters"]["complexity_method"], method)
                 self.assertEqual(run.routing_diagnostics["complexity_method"], method)
 
+    def test_inference_noise_results_predictions_and_downloads(self):
+        request = payload()
+        request["config"]["hyperparameters"]["inference_noise_levels"] = [0.0, 0.1, 0.2]
+        run_id = self.run_experiment(request)
+        run = self.client.get(f"/api/v1/runs/{run_id}").json()
+        report = run["inference_noise_evaluation"]
+        self.assertEqual([row["noise_level"] for row in report["levels"]], [0.0, 0.1, 0.2])
+        self.assertEqual(run["aggregate_metrics"]["nse"], report["summary"]["aggregate"]["mean"]["nse"])
+        clean = self.client.get(f"/api/v1/runs/{run_id}/predictions?inference_noise=0.0").json()
+        noisy = self.client.get(f"/api/v1/runs/{run_id}/predictions?inference_noise=0.2").json()
+        self.assertEqual(clean["total"], noisy["total"])
+        self.assertNotEqual(clean["items"][0]["predicted_mm_day"], noisy["items"][0]["predicted_mm_day"])
+        self.assertEqual([r["observed_mm_day"] for r in clean["items"]],
+                         [r["observed_mm_day"] for r in noisy["items"]])
+        self.assertEqual(self.client.get(f"/api/v1/runs/{run_id}/predictions?inference_noise=0.3").status_code, 422)
+        self.assertEqual(self.client.get(f"/api/v1/runs/{run_id}/predictions?inference_noise=-1").status_code, 422)
+        self.assertEqual(self.client.get(f"/api/v1/runs/{run_id}/metrics").json()["inference_noise_evaluation"], report)
+        download = self.client.get(f"/api/v1/runs/{run_id}/artifacts/inference_noise_evaluation")
+        self.assertEqual(download.json(), report)
+        archive = self.client.get(f"/api/v1/runs/{run_id}/artifacts/archive")
+        with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
+            self.assertEqual(json.loads(bundle.read("inference_noise_evaluation.json")), report)
+            self.assertIn("inference_noise_predictions.csv", bundle.namelist())
+        for invalid in ([], [-0.1], [0.0, 0.0]):
+            request["config"]["hyperparameters"]["inference_noise_levels"] = invalid
+            self.assertEqual(self.client.post("/api/v1/experiments", json=request).status_code, 422)
+
     def test_invalid_complexity_selection_and_context_are_rejected(self):
         body = payload()
         body["config"]["hyperparameters"]["complexity_method"] = "unknown"
@@ -191,9 +218,9 @@ class APITests(unittest.TestCase):
         from complexity_ensemble.regional_cli import config_from_mapping as cli_parser
         self.assertEqual(cli_parser, config_from_mapping)
 
-    def test_all_training_strategies_and_both_experts_run_through_worker(self):
-        for expert in ("mlp", "pinnmamba"):
-            for approach in ("soft_routing", "hard_routing", "distillation", "no_routing",
+    def test_all_training_strategies_and_experts_run_through_worker(self):
+        for expert in ("mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"):
+            for approach in ("soft_routing", "hard_routing", "learned_gate", "distillation", "no_routing",
                              "static_50_50", "ood_fallback", "stacking"):
                 with self.subTest(expert=expert, approach=approach):
                     request = payload()
@@ -206,6 +233,48 @@ class APITests(unittest.TestCase):
                     summary = self.client.get(f"/api/v1/runs/{run_id}").json()
                     self.assertEqual(summary["failures"], [])
                     self.assertEqual(summary["requested_config"]["strategy"]["approach"], approach)
+
+    def test_learned_gate_api_configuration_and_diagnostics(self):
+        self.assertIn("learned_gate", self.client.get("/api/v1/capabilities").json()["training_approaches"])
+        defaults = self.client.get("/api/v1/ui/bootstrap").json()["config"]["hyperparameters"]
+        self.assertEqual(defaults["learned_gate_hidden_size"], 32)
+        self.assertEqual(defaults["learned_gate_target_complex_fraction"], .5)
+        request = payload()
+        request["config"]["strategy"]["approach"] = "learned_gate"
+        request["config"]["hyperparameters"].update(
+            learned_gate_hidden_size=13, learned_gate_target_complex_fraction=.7,
+            complexity_method="ph", routing_context_length=1, inference_noise_levels=[0., .2])
+        run_id = self.run_experiment(request)
+        run = self.client.get(f"/api/v1/runs/{run_id}").json()
+        self.assertEqual(run["display_name"], "mlp_learned_gate")
+        self.assertEqual(run["config"]["learned_gate"]["hidden_size"], 13)
+        self.assertEqual(run["config"]["learned_gate"]["target_complex_fraction"], .7)
+        self.assertEqual(set(run["loss_traces"]), {"learned_gate"})
+        self.assertTrue(run["routing_diagnostics"]["learned_gate_active"])
+        self.assertFalse(run["routing_diagnostics"]["complexity_routing_active"])
+        self.assertEqual(len(run["inference_noise_evaluation"]["levels"]), 2)
+        rows = self.client.get(f"/api/v1/runs/{run_id}/predictions?inference_noise=0.2").json()["items"]
+        self.assertTrue(rows)
+        self.assertTrue(all(0 < row["complex_weight"] < 1 for row in rows))
+        for invalid in ({"learned_gate_hidden_size": 0}, {"learned_gate_target_complex_fraction": 1.1}):
+            body = payload()
+            body["config"]["strategy"]["approach"] = "learned_gate"
+            body["config"]["hyperparameters"].update(invalid)
+            self.assertEqual(self.client.post("/api/v1/experiments", json=body).status_code, 422)
+
+    def test_state_equation_pinns_run_through_http_worker(self):
+        for name in ("hbv", "gr4j_cemaneige"):
+            with self.subTest(physics=name):
+                request = payload()
+                request["config"]["physics"] = {"name": name}
+                request["config"]["model"].update({"complex_expert": "pinnmamba",
+                    "mamba_hidden_size": 8, "mamba_feed_forward_size": 8})
+                run_id = self.run_experiment(request)
+                summary = self.client.get(f"/api/v1/runs/{run_id}").json()
+                self.assertEqual(summary["failures"], [])
+                self.assertEqual(summary["config"]["physics"]["name"], name)
+                self.assertEqual(summary["config"]["physics_contract"]["formulation"],
+                                 "discrete_time_state_equation_pinn")
 
     def test_result_downloads_and_promotion(self):
         run_id = self.run_experiment()
@@ -262,6 +331,7 @@ class APITests(unittest.TestCase):
             return response.json()
         executor.request = request
         request_body = ExperimentRequest.model_validate(payload()).model_dump(mode="json")
+        request_body["config"]["hyperparameters"]["inference_noise_levels"] = [0.0, 0.2]
         config = self.application.experiment_config(request_body)
         with patch("complexity_ensemble.remote.time.sleep"):
             result = execute_experiment(config, executor=executor)
@@ -269,6 +339,49 @@ class APITests(unittest.TestCase):
         self.assertIn("api_run_id", result.resolved_config)
         self.assertIsInstance(result.predictions[0].target_date, date)
         self.assertEqual(result.resolved_config["hyperparameters"]["device"], "cpu")
+
+        self.assertEqual(set(result.inference_noise_predictions), {0.0, 0.2})
+        self.assertEqual([row["noise_level"] for row in result.inference_noise_evaluation["levels"]], [0.0, 0.2])
+        self.assertNotEqual(result.inference_noise_predictions[0.0][0].predicted_mm_day,
+                            result.inference_noise_predictions[0.2][0].predicted_mm_day)
+
+    def test_standalone_mamba_checkpoint_survives_worker_and_remote_save(self):
+        body = payload()
+        body["config"]["model"].update(
+            complex_expert="mamba2", mamba_hidden_size=4, mamba_layers=1,
+            mamba_feed_forward_size=8, mamba_state_size=4, mamba_head_dim=4,
+        )
+        body["config"]["hyperparameters"]["physics_weight"] = 0.
+        executor = RemoteExecutor("http://testserver", "ch", token="test-token")
+
+        def request(method, path, payload=None, *, key=None, binary=False):
+            headers = {"Idempotency-Key": key} if key else {}
+            response = self.client.request(method, "/api/v1" + path, json=payload, headers=headers)
+            self.assertLess(response.status_code, 400, response.text)
+            if method == "POST" and path == "/experiments":
+                self.process_next()
+            return response.content if binary else response.json()
+
+        executor.request = request
+        config = self.application.experiment_config(ExperimentRequest.model_validate(body).model_dump(mode="json"))
+        with patch("complexity_ensemble.remote.time.sleep"):
+            result = execute_experiment(config, executor=executor)
+        run_id = result.resolved_config["api_run_id"]
+        self.assertEqual(list(result.checkpoints), [0])
+        stored = self.application.runs.get(run_id)
+        checkpoint = stored.path / "checkpoint_seed_0.pt"
+        self.assertTrue(checkpoint.is_file())
+        self.assertEqual(result.checkpoints[0]["contract"]["model"]["complex_expert"], "mamba2")
+        response = self.client.get(f"/api/v1/runs/{run_id}/artifacts/archive")
+        with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+            self.assertEqual(bundle.read(checkpoint.name), checkpoint.read_bytes())
+        from complexity_ensemble.result_registry import save_run
+        local = save_run(result, self.settings.storage_dir / "local-copy")
+        with (local.path / checkpoint.name).open("rb") as source:
+            restored = torch.load(source, map_location="cpu", weights_only=True)
+        self.assertEqual(restored["contract"], result.checkpoints[0]["contract"])
+        for key, tensor in result.checkpoints[0]["state_dict"].items():
+            torch.testing.assert_close(restored["state_dict"][key], tensor)
 
     def test_remote_queued_cancellation_returns_a_renderable_empty_result(self):
         executor = RemoteExecutor("http://testserver", "ch")

@@ -22,7 +22,7 @@ def _dataclass_values(cls: type[T], value: Mapping[str, object]) -> dict[str, ob
     allowed = {item.name for item in fields(cls)}
     result = {key: item for key, item in value.items() if key in allowed}
     for key in (
-        "mlp_widths", "seeds", "robustness_noise_levels", "event_types", "release_states",
+        "mlp_widths", "seeds", "inference_noise_levels", "robustness_noise_levels", "routing_budget_percentiles", "event_types", "release_states",
     ):
         if key in result and isinstance(result[key], list):
             result[key] = tuple(result[key])  # type: ignore[index]

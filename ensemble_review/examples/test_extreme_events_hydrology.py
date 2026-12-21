@@ -252,8 +252,8 @@ def run_experiment(
 ) -> list[ExtremeEventRecord]:
     if not 0.0 < quantile < 1.0:
         raise ValueError("quantile must be strictly between zero and one")
-    if not architectures or set(architectures) - {"mlp", "pinnmamba"}:
-        raise ValueError("architectures must contain only 'mlp' and/or 'pinnmamba'")
+    if not architectures or set(architectures) - {"mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"}:
+        raise ValueError("architectures must contain only mlp, pinnmamba, mamba, mamba2, mamba3, and/or lightmamba")
     if not seeds:
         raise ValueError("at least one seed is required")
     device = resolve_device(device)
@@ -336,7 +336,7 @@ def main() -> None:
     parser.add_argument("--basin", default="2011")
     parser.add_argument("--start", default="2000-01-01")
     parser.add_argument("--end", default="2020-12-31")
-    parser.add_argument("--without-landcover", action="store_true")
+    parser.add_argument("--without-landcover", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--sequence-length", type=int, default=30)
     parser.add_argument("--quantile", type=float, default=0.95)
     parser.add_argument("--architectures", default="mlp,pinnmamba")
@@ -360,7 +360,6 @@ def main() -> None:
             args.basin,
             start=args.start,
             end=args.end,
-            include_landcover=not args.without_landcover,
         )
     else:
         if args.csv is None:

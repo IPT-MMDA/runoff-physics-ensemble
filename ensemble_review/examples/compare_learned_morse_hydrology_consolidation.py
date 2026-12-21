@@ -62,7 +62,7 @@ def main(
     parser.add_argument("--basin", default="2011")
     parser.add_argument("--start", default="2000-01-01")
     parser.add_argument("--end", default="2020-12-31")
-    parser.add_argument("--without-landcover", action="store_true")
+    parser.add_argument("--without-landcover", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--sequence-length", type=int, default=30)
     parser.add_argument(
         "--tda-context-length", type=int, default=128,
@@ -97,7 +97,7 @@ def main(
         help="Soft routing transition width relative to score IQR (default: 0.15)",
     )
     parser.add_argument("--simple", choices=("rbf", "fourier"), default="rbf")
-    parser.add_argument("--complex", choices=("mlp", "pinnmamba"), default="mlp")
+    parser.add_argument("--complex", choices=("mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"), default="mlp")
     parser.add_argument(
         "--models",
         default=",".join(DEFAULT_MODELS),
@@ -153,7 +153,6 @@ def main(
             args.basin,
             start=args.start,
             end=args.end,
-            include_landcover=not args.without_landcover,
         )
     else:
         if args.csv is None:

@@ -36,8 +36,8 @@ def write_hyd(root, days, basins=("2011",), overlap=7.56):
         writer.writerows((basin, overlap) for basin in basins)
     with (descriptive / "HYDRESPONSES_descriptive_hydro_geological_terrestrial_info.csv").open("w", newline="") as f:
         writer = csv.writer(f, delimiter=";")
-        writer.writerow(("catchmentnr", "drainage_density", "SOILDEPTH_deep"))
-        writer.writerows((basin, 2, 30) for basin in basins)
+        writer.writerow(("catchmentnr", "drainage_density", "SOILDEPTH_deep", "Q95"))
+        writer.writerows((basin, 2, 30, 10) for basin in basins)
     for basin in basins:
         with (base / f"HYDRESPONSES_basevars_catchment_{basin}.csv").open("w", newline="") as f:
             writer = csv.writer(f, delimiter=";")
@@ -101,6 +101,7 @@ class HYDResponsesTests(unittest.TestCase):
             for name in HYD_RESPONSES_FEATURES:
                 self.assertEqual(name in result.resolved_config["feature_names"], name in selected)
             self.assertEqual("hyd_drainage_density" in result.resolved_config["static_feature_names"], static)
+            self.assertNotIn("hyd_Q95", result.resolved_config["static_feature_names"])
             restored = config_from_mapping(json_safe(result.resolved_config))
             self.assertEqual(restored.hyd_responses_features, selected)
             self.assertEqual(restored.hyd_responses_static, static)

@@ -1,2 +1,6 @@
 /api-server.json
 /artifacts/api/
+/artifacts/hydrology/
+.DS_Store
+*:Zone.Identifier
+/.gradio/

@@ -188,6 +188,7 @@ class RunResponse(Contract):
     loss_traces: dict[str, list[float | None]]
     extreme_events: list[dict]
     drought_details: dict = Field(default_factory=dict)
+    inference_noise_evaluation: dict = Field(default_factory=dict)
     drought_summary: dict = Field(default_factory=dict)
     flood_summary: dict = Field(default_factory=dict)
     failures: list[str]

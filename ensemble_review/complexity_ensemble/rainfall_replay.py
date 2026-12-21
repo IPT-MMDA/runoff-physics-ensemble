@@ -30,6 +30,7 @@ class Replay:
     extra_features: tuple[str, ...]
     static_feature_count: int
     forecast_mode: str
+    issue_weather: tuple[tuple[float, float, float] | None, ...] = ()
 
 
 def illustrative_bucket(precipitation: tuple[float, ...],
@@ -84,7 +85,7 @@ def make_replay(series: HydrologySeries, predictions: list[object],
                 start: date | str, *, context_days: int = 30,
                 event_days: int = 14, extra_features: tuple[str, ...] = (),
                 static_feature_count: int = 0,
-                forecast_mode: str = "one_day") -> Replay:
+                forecast_mode: str = "one_day", persist_observations: bool = True) -> Replay:
     start = date.fromisoformat(start) if isinstance(start, str) else start
     by_date: dict[date, list[float]] = {}
     for row in predictions:
@@ -109,7 +110,9 @@ def make_replay(series: HydrologySeries, predictions: list[object],
         (getattr(row, "seed", 0), getattr(row, "issue_date", None), row.target_date):
         row.predicted_mm_day for row in predictions if row.basin_id == series.basin_id
     }
-    previous_input_flow, lead_days, issue_dates = [], [], []
+    previous_input_flow, lead_days, issue_dates, issue_weather = [], [], [], []
+    weather_columns = tuple(series.forcing_names.index(name) for name in
+                            ("precipitation", "pet", "temperature"))
     for offset, day in enumerate(days):
         rows = [row for row in predictions if row.basin_id == series.basin_id
                 and row.target_date == day]
@@ -117,6 +120,12 @@ def make_replay(series: HydrologySeries, predictions: list[object],
         issue = getattr(rows[0], "issue_date", None) if rows else None
         lead_days.append(lead)
         issue_dates.append(issue)
+        if forecast_mode == "rolling" and persist_observations:
+            issue_index = indices.get(issue)
+            if issue_index is None and lead > 1 and offset >= context_days:
+                raise ValueError("Issue-day weather is missing for the selected rolling forecast")
+            issue_weather.append(None if issue_index is None else tuple(
+                float(series.forcings[issue_index, col]) for col in weather_columns))
         if lead > 1:
             feedback = [prior_predictions[(getattr(row, "seed", 0), issue,
                                            day - timedelta(days=1))]
@@ -135,7 +144,7 @@ def make_replay(series: HydrologySeries, predictions: list[object],
         context_days,
         storage, evaporation, runoff,
         tuple(previous_input_flow), tuple(lead_days), tuple(issue_dates),
-        extra_features, static_feature_count, forecast_mode,
+        extra_features, static_feature_count, forecast_mode, tuple(issue_weather),
     )
 
 
@@ -199,13 +208,18 @@ def forecast_snapshot(replay: Replay, day_number: int) -> dict[str, object]:
         raise ValueError(f"day number must be between 1 and {count}")
     i = replay.context_days + day_number - 1
     first = i - replay.context_days
+    issue_weather = replay.issue_weather[i] if replay.issue_weather else None
+    held_days = min(replay.lead_days[i] - 1, replay.context_days) if issue_weather is not None else 0
+    observed_end = i - held_days
+    rain, pet, temperature = issue_weather if issue_weather is not None else (0., 0., 0.)
     return {
         "target_date": replay.dates[i],
         "start_date": replay.dates[first],
         "end_date": replay.dates[i - 1],
-        "rain_total": sum(replay.precipitation[first:i]),
-        "pet_total": sum(replay.pet[first:i]),
-        "temperature_mean": sum(replay.temperature[first:i]) / replay.context_days,
+        "rain_total": sum(replay.precipitation[first:observed_end]) + held_days * rain,
+        "pet_total": sum(replay.pet[first:observed_end]) + held_days * pet,
+        "temperature_mean": (sum(replay.temperature[first:observed_end])
+                             + held_days * temperature) / replay.context_days,
         "previous_flow": replay.previous_input_flow[i],
         "previous_flow_kind": "Predicted feedback" if replay.lead_days[i] > 1 else "Observed",
         "predicted": replay.predicted[i],
@@ -228,9 +242,11 @@ def forecast_diagram(replay: Replay, day_number: int) -> str:
     issue = item["issue_date"]
     issue_text = f"Issued {issue.isoformat()}" if issue else "Observed flow through prior day"
     extra = ", ".join(replay.extra_features) if replay.extra_features else "none"
-    weather_note = ("Rolling mode uses historical weather after the issue date."
-                    if replay.forecast_mode == "rolling" else
-                    "The input window ends before the target day.")
+    if replay.forecast_mode == "rolling":
+        weather_note = ("Rolling mode holds weather at its issue-day values." if replay.issue_weather
+                        else "This saved run used historical weather after the issue date.")
+    else:
+        weather_note = "The input window ends before the target day."
     card = "border:1px solid #cbdde8;border-radius:16px;padding:20px;box-shadow:0 3px 12px #17324d14;"
     return f'''<section style="background:#f5f9fc;border:1px solid #cbdde8;border-radius:16px;padding:20px;color:#17324d;font-family:system-ui,sans-serif;overflow-x:auto"
       role="region" aria-label="Input window {start} through {end} produces forecast for {target}">

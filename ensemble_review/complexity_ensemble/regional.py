@@ -32,6 +32,7 @@ from .camels_ch_chem import (
     CAMELSCHChemPressures,
 )
 from .hydrology import HydrologyRoutedOutput, RoutedHydrologyModel
+from .mamba_checkpoints import MAMBA_ARCHITECTURES, standalone_mamba_contract, training_data_digest
 from .hydrology_comparison import _add_observation_noise, _metrics
 from .benchmarks import BenchmarkConfig, validate_benchmark
 from .hydrology_data import HydrologySeries, load_camels_ch
@@ -402,10 +403,34 @@ class BasinCatalogRecord:
     geometry: object | None = None
 
 
-_LEAKAGE_WORDS = (
-    "discharge", "runoff", "streamflow", "precip", "temperature", "climate",
-    "aridity", "pet_mean", "snow_fraction", "high_flow", "low_flow", "q_mean",
-)
+# Only source/column pairs that describe physical catchment properties. The
+# climate and hydrology tables contain retrospective summaries, and land cover,
+# glaciers and infrastructure need dated snapshots to be used in forecasts.
+_CAMELS_STATIC_COLUMNS = {
+    "CAMELS_CH_topographic_attributes.csv": frozenset((
+        "area", "area_km2", "area(km2)", "catchment_area", "catchment_area(km2)",
+        "gauge_lat", "gauge_lon", "gauge_easting", "gauge_northing", "gauge_elevation",
+        "elev_min", "elev_max", "elev_mean", "elev_percentile10", "elev_percentile25",
+        "elev_percentile50", "elev_percentile75", "elev_percentile90",
+        "slope_mean", "flat_area_perc", "steep_area_perc",
+    )),
+    "CAMELS_CH_geology_attributes.csv": frozenset((
+        "geo_porosity", "geo_log10_permeability", "unconsol_sediments",
+        "siliciclastic_sedimentary", "mixed_sedimentary", "carbonate_sedimentary",
+        "pyroclastic", "acid_volcanic", "basic_volcanic", "acid_plutonic",
+        "intermediate_plutonic", "basic_plutonic", "metamorphics",
+    )),
+    "CAMELS_CH_hydrogeology_attributes.csv": frozenset((
+        "unconsol_coarse_perc", "unconsol_medium_perc", "unconsol_fine_perc",
+        "unconsol_imperm_perc", "hardrock_perc", "hardrock_imperm_perc", "karst_perc",
+    )),
+    "CAMELS_CH_soil_attributes.csv": frozenset((
+        "sand_perc", "silt_perc", "clay_perc", "organic_perc", "bulk_dens",
+        "tot_avail_water", "porosity", "conductivity", "root_depth", "coarse_fragm_perc",
+    )),
+}
+_CAMELS_STATIC_FEATURES = frozenset().union(*_CAMELS_STATIC_COLUMNS.values())
+_GAUGE_ID_COLUMNS = {"gauge_id", "station_id", "basin_id", "id", "gauge_code"}
 
 
 def _normalize_basin_id(value: object) -> str:
@@ -447,10 +472,9 @@ class CAMELSCHCatalog:
         }
         attributes: dict[str, dict[str, float | None]] = {item: {} for item in basin_ids}
         names: dict[str, str] = {}
-        # Attribute releases differ slightly in directory naming.  Joining all
-        # tabular metadata by a recognizable gauge id keeps the loader robust.
-        for path in self.root.rglob("*.csv"):
-            if "timeseries" in path.parts or "annual_timeseries" in path.parts:
+        for filename, columns in _CAMELS_STATIC_COLUMNS.items():
+            path = self.root / "static_attributes" / filename
+            if not path.is_file():
                 continue
             try:
                 # Some CAMELS-CH releases use Windows Western European text
@@ -464,23 +488,23 @@ class CAMELSCHCatalog:
             except (OSError, UnicodeError, csv.Error):
                 continue
             for row in rows:
-                identifier = next((_normalize_basin_id(row[key]) for key in row if key.lower() in {
-                    "gauge_id", "station_id", "basin_id", "id", "gauge_code"
-                } and _normalize_basin_id(row[key]) in basin_ids), None)
+                identifier = next((_normalize_basin_id(row[key]) for key in row
+                                   if key.lower() in _GAUGE_ID_COLUMNS
+                                   and _normalize_basin_id(row[key]) in basin_ids), None)
                 if identifier is None:
                     continue
                 for key, raw in row.items():
                     lower = key.lower()
-                    if any(word in lower for word in _LEAKAGE_WORDS):
-                        continue
                     if lower in {"name", "station_name", "gauge_name"} and raw:
                         names[identifier] = raw.strip()
+                    if lower not in columns:
+                        continue
                     try:
                         value = float(raw) if raw not in (None, "", "NA", "NaN", "nan") else None
                     except ValueError:
                         continue
                     if value is None or math.isfinite(value):
-                        attributes[identifier][key] = value
+                        attributes[identifier][lower] = value
         geometry: dict[str, object] = {}
         try:
             import geopandas as gpd
@@ -509,9 +533,8 @@ class CAMELSCHCatalog:
                     frame.geometry = frame.geometry.simplify(
                         tolerance=0.002, preserve_topology=True
                     )
-                id_column = next((column for column in frame.columns if column.lower() in {
-                    "gauge_id", "station_id", "basin_id", "id", "gauge_code"
-                }), None)
+                id_column = next((column for column in frame.columns
+                                  if column.lower() in _GAUGE_ID_COLUMNS), None)
                 if id_column:
                     name_column = next((column for column in frame.columns if column.lower() in {
                         "name", "station_name", "gauge_name"
@@ -541,20 +564,15 @@ class CAMELSCHCatalog:
         return tuple(record.basin_id for record in self.records if record.eligible)
 
     def load_series(self, basin_id: str, start: date, end: date) -> HydrologySeries:
-        # Regional models receive land-cover and other catchment descriptors
-        # through the static-attribute path. Requiring annual land-cover files
-        # here would otherwise discard every daily record for releases that do
-        # not ship that optional product.
         return load_camels_ch(
             self.root, basin_id, start=start.isoformat(), end=end.isoformat(),
-            include_landcover=False,
         )
 
     def load_case_study_series(self, basin_id: str, start: date, end: date) -> HydrologySeries:
         """Preserve weather dates with missing discharge for low-data calibration."""
         return load_camels_ch(
             self.root, basin_id, start=start.isoformat(), end=end.isoformat(),
-            include_landcover=False, allow_missing_discharge=True,
+            allow_missing_discharge=True,
         )
 
 
@@ -570,6 +588,7 @@ class RegionalSplit:
     routing_features: torch.Tensor | None = None
     physics_weather: torch.Tensor | None = None
     physics_snow_threshold: torch.Tensor | None = None
+    complex_basin_mask: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -816,6 +835,7 @@ class ExperimentResult:
     hanze_details: dict[str, object] = field(default_factory=dict)
     inference_noise_evaluation: dict[str, object] = field(default_factory=dict)
     inference_noise_predictions: dict[float, list[PredictionRecord]] = field(default_factory=dict)
+    checkpoints: dict[int, dict[str, object]] = field(default_factory=dict, repr=False)
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -865,6 +885,7 @@ def _train(
     physics_weather = None if split.physics_weather is None else split.physics_weather.to(device)
     snow_threshold = None if split.physics_snow_threshold is None else split.physics_snow_threshold.to(device)
     routing_features = None if split.routing_features is None else split.routing_features.to(device)
+    basin_mask = None if split.complex_basin_mask is None else split.complex_basin_mask.to(device)
 
     def physics_arguments(indices, noisy):
         if model.state_pinn is None:
@@ -872,7 +893,7 @@ def _train(
         return dict(normalized_inputs=noisy, static_inputs=static[indices],
                     physics_weather=None if physics_weather is None else physics_weather[indices],
                     physics_snow_threshold=None if snow_threshold is None else snow_threshold[indices])
-    if strategy.approach in {"soft_routing", "hard_routing", "learned_gate", "distillation"}:
+    if basin_mask is None and strategy.approach in {"soft_routing", "hard_routing", "learned_gate", "distillation"}:
         model.fit_router(inputs, routing_features)
     generator = seeded_generator(device, seed + 104729)
 
@@ -901,7 +922,15 @@ def _train(
                     history[:, -inputs.shape[1]:] = noisy
                     batch_routing = model.complexity_estimator.estimate(history)
                 optimizer.zero_grad()
-                if hard:
+                if basin_mask is not None:
+                    routed = _predict_fixed_basins(model, noisy, static[indices], basin_mask[indices])
+                    data_loss = (routed.discharge.squeeze(-1) - targets[indices]).square().mean()
+                    loss = data_loss
+                    if hp.physics_weight:
+                        physics = model.physics_residual(routed.discharge, physical[indices],
+                                                         **physics_arguments(indices, noisy)).square().mean()
+                        loss = loss + hp.physics_weight * physics
+                elif hard:
                     # Inline the static-aware hard loss.
                     soft = model(noisy, return_details=True, static_inputs=static[indices],
                                  routing_features=batch_routing)
@@ -1077,14 +1106,33 @@ def _event_thresholds(config: ExtremeEventConfig, targets: tuple[str, ...],
     return thresholds
 
 
+def _predict_fixed_basins(
+    model: RoutedHydrologyModel, inputs: torch.Tensor, static: torch.Tensor,
+    complex_mask: torch.Tensor,
+) -> HydrologyRoutedOutput:
+    """Evaluate each expert only on rows assigned to it, in original row order."""
+    raw = inputs.new_empty((len(inputs), 1))
+    for expert, mask in ((model.simple_expert, ~complex_mask), (model.complex_expert, complex_mask)):
+        rows = mask.nonzero(as_tuple=True)[0]
+        if len(rows):
+            raw[rows] = expert(inputs[rows], static[rows])
+    return HydrologyRoutedOutput(
+        model._positive_discharge(raw), complex_mask.to(inputs.dtype),
+        raw.masked_fill(complex_mask[:, None], 0), raw.masked_fill(~complex_mask[:, None], 0),
+    )
+
+
 def _predict_with_approach(
     model: RoutedHydrologyModel, inputs: torch.Tensor, static: torch.Tensor,
     approach: str, *, stacking_weight: float | None = None,
     ood_detector: MahalanobisOODDetector | None = None,
     routing_features: torch.Tensor | None = None,
+    complex_basin_mask: torch.Tensor | None = None,
 ) -> tuple[HydrologyRoutedOutput, torch.Tensor]:
     """Apply one trained approach to a batch of normalized input windows."""
     ood_score = torch.full((len(inputs),), float("nan"), device=inputs.device)
+    if complex_basin_mask is not None:
+        return _predict_fixed_basins(model, inputs, static, complex_basin_mask), ood_score
     if approach not in {"no_routing", "static_50_50", "ood_fallback", "stacking"}:
         output = model(inputs, return_details=True, static_inputs=static,
                        hard=approach == "hard_routing", routing_features=routing_features)
@@ -1115,6 +1163,26 @@ def _predict_with_approach(
     return output, ood_score
 
 
+def _rolling_issue_blocks(split: RegionalSplit, target_basins: Sequence[str], horizon: int) -> list[list[int]]:
+    by_basin: dict[str, list[int]] = {}
+    for index, basin in enumerate(split.basin_ids):
+        by_basin.setdefault(basin, []).append(index)
+    blocks: list[list[int]] = []
+    for basin in target_basins:
+        indices = by_basin.get(basin, [])
+        indices.sort(key=lambda index: split.target_dates[index])
+        continuous: list[list[int]] = []
+        for index in indices:
+            if (not continuous or split.target_dates[index]
+                    != split.target_dates[continuous[-1][-1]] + timedelta(days=1)):
+                continuous.append([])
+            continuous[-1].append(index)
+        for segment in continuous:
+            for offset in range(0, len(segment), horizon):
+                blocks.append(segment[offset:offset + horizon])
+    return blocks
+
+
 def _rolling_test_predictions(
     model: RoutedHydrologyModel, data: RegionalHydrologyData,
     config: RegionalExperimentConfig, seed: int, device: torch.device,
@@ -1123,14 +1191,15 @@ def _rolling_test_predictions(
     compute_physics: bool = True,
     progress_callback: ProgressCallback | None = None,
     cancellation_token: object | None = None,
+    batch_predictor: Callable[[torch.Tensor, torch.Tensor, int], HydrologyRoutedOutput] | None = None,
 ) -> list[PredictionRecord]:
-    """Forecast non-overlapping blocks, replacing future observed flow with predictions.
-
-    Future meteorological covariates are historical observations, so this is a
-    perfect-weather hindcast rather than an operational weather forecast.
+    """Forecast non-overlapping blocks from observations available at issuance.
 
     Independent issue windows share a batch; leads within each issue remain
-    sequential. Predictions stay on the device until the whole batch is done.
+    sequential. Observed predictors persist at their issue-day values, known
+    calendar features advance, and earlier predictions supply discharge.
+    An optional batch predictor receives the input, static data, and number of
+    discharge observations replaced by earlier forecast leads in the input.
     """
     result: list[PredictionRecord] = []
     q_index = data.feature_names.index("previous_discharge")
@@ -1138,28 +1207,12 @@ def _rolling_test_predictions(
     mean = float(data.feature_mean[q_index])
     std = float(data.feature_scale[q_index])
     horizon = config.forecast.horizon_days
-    water_states = set(HYD_RESPONSES_FEATURES) | set(CAMELS_CH_STATE_FEATURES)
-    state_indices = [i for i, name in enumerate(data.feature_names)
-                     if name in water_states or name.removesuffix("_available") in water_states]
+    held_indices = [i for i, name in enumerate(data.feature_names)
+                    if name not in {"previous_discharge", "day_sin", "day_cos"}]
     estimator = getattr(model, "complexity_estimator", None)
     if config.strategy.approach not in {"soft_routing", "hard_routing", "distillation"}:
         estimator = None
-    blocks: list[list[int]] = []
-    by_basin: dict[str, list[int]] = {}
-    for index, basin in enumerate(data.test.basin_ids):
-        by_basin.setdefault(basin, []).append(index)
-    for basin in data.target_basins:
-        indices = by_basin.get(basin, [])
-        indices.sort(key=lambda index: data.test.target_dates[index])
-        continuous: list[list[int]] = []
-        for index in indices:
-            if (not continuous or data.test.target_dates[index]
-                    != data.test.target_dates[continuous[-1][-1]] + timedelta(days=1)):
-                continuous.append([])
-            continuous[-1].append(index)
-        for segment in continuous:
-            for offset in range(0, len(segment), horizon):
-                blocks.append(segment[offset:offset + horizon])
+    blocks = _rolling_issue_blocks(data.test, data.target_basins, horizon)
 
     total = sum(map(len, blocks))
     completed = 0
@@ -1175,9 +1228,12 @@ def _rolling_test_predictions(
         # residual, and OOD score. Only completed leads are read below.
         values = data.test.inputs.new_full((len(batch), max_leads, 4), float("nan"), device=device)
         scores = None
-        if state_indices:
-            issue_states = data.test.inputs[starts, -1][:, state_indices].to(device)
-            issue_physical_states = data.test.physical_inputs[starts, -1][:, state_indices].to(device)
+        if held_indices:
+            issue_observations = data.test.inputs[starts, -1][:, held_indices].to(device)
+            issue_physical = data.test.physical_inputs[starts, -1][:, held_indices].to(device)
+            if estimator is not None:
+                assert data.test.routing_inputs is not None
+                issue_routing = data.test.routing_inputs[starts, -1][:, held_indices].to(device)
         for lead in range(max_leads):
             if _cancelled(cancellation_token):
                 return []
@@ -1193,10 +1249,9 @@ def _rolling_test_predictions(
                 flow = values[positions, lead - count:lead, 0] * scale
                 physical[:, -count:, q_index] = flow
                 normalized[:, -count:, q_index] = (flow - mean) / std
-                # Persist both issue-day water states and availability masks.
-                if state_indices:
-                    normalized[:, -count:, state_indices] = issue_states[positions, None, :]
-                    physical[:, -count:, state_indices] = issue_physical_states[positions, None, :]
+                if held_indices:
+                    normalized[:, -count:, held_indices] = issue_observations[positions, None, :]
+                    physical[:, -count:, held_indices] = issue_physical[positions, None, :]
             history = None
             if estimator is not None:
                 assert data.test.routing_inputs is not None
@@ -1205,17 +1260,25 @@ def _rolling_test_predictions(
                 if count:
                     flow = values[positions, lead - count:lead, 0] * scale
                     history[:, -count:, q_index] = (flow - mean) / std
+                    if held_indices:
+                        history[:, -count:, held_indices] = issue_routing[positions, None, :]
             static = data.test.static_inputs[indices].to(device)
             routing_features = estimator.estimate(history) if history is not None else None
             if routing_features is not None and complexity_estimates is not None:
                 if scores is None:
                     scores = routing_features.new_empty((len(batch), max_leads, routing_features.shape[-1]))
                 scores[positions, lead] = routing_features.detach()
-            output, ood_score = _predict_with_approach(
-                model, normalized, static, config.strategy.approach,
-                stacking_weight=stacking_weight, ood_detector=ood_detector,
-                routing_features=routing_features,
-            )
+            if batch_predictor is None:
+                output, ood_score = _predict_with_approach(
+                    model, normalized, static, config.strategy.approach,
+                    stacking_weight=stacking_weight, ood_detector=ood_detector,
+                    routing_features=routing_features,
+                    complex_basin_mask=(None if data.test.complex_basin_mask is None
+                                        else data.test.complex_basin_mask[indices].to(device)),
+                )
+            else:
+                output = batch_predictor(normalized, static, count)
+                ood_score = normalized.new_full((len(indices),), float("nan"))
             residual = output.discharge.new_full((len(indices),), float("nan"))
             if compute_physics and getattr(model, "physics_available", False):
                 physics_kwargs = {}
@@ -1283,6 +1346,8 @@ def _resolved(config: RegionalExperimentConfig, data: RegionalHydrologyData) -> 
     for split in ("train", "validation", "test"):
         item = value["dates"][split]  # type: ignore[index]
         item["start"], item["end"] = str(item["start"]), str(item["end"])
+    if config.forecast.mode == "rolling":
+        value["rolling_observations"] = "issue_day_persistence"
     if config.extremes.mode == "drought":
         value["drought_verification"] = {
             "method": DROUGHT_VERIFICATION,
@@ -1290,7 +1355,7 @@ def _resolved(config: RegionalExperimentConfig, data: RegionalHydrologyData) -> 
             "target_source": "experiment observed discharge",
             "averaging_days": 7,
             "issue_handling": "separate_forecast_trajectories",
-            "weather": "perfect_weather_hindcast" if config.forecast.mode == "rolling" else "historical_inputs",
+            "weather": "issue_day_persistence" if config.forecast.mode == "rolling" else "historical_inputs",
             "provided_event_labels": False,
         }
         if config.benchmark.mode == "bafu_only":
@@ -1322,7 +1387,8 @@ def preview_regional_hydrology_data(series_by_basin, static_attributes, scope, d
         static_feature_names=tuple(sorted({key for b in training for key in static_attributes.get(b, {})})))
 
 
-def prepare_regional_data(config, *, catalog=None, series_by_basin=None, audit_only=False):
+def prepare_regional_data(config, *, catalog=None, series_by_basin=None, audit_only=False,
+                          fixed_basin_routing=False):
     """Shared read-only loading and window preparation; never fits a model."""
     config.validate()
     catalog = catalog or CAMELSCHCatalog(config.data_root)
@@ -1330,7 +1396,7 @@ def prepare_regional_data(config, *, catalog=None, series_by_basin=None, audit_o
     training = effective_training_basins(config.basins, eligible)
     relevant = tuple(dict.fromkeys((*training, *config.basins.target_basins)))
     hp = config.hyperparameters
-    routed = config.strategy.approach in {"soft_routing", "hard_routing", "distillation"}
+    routed = not fixed_basin_routing and config.strategy.approach in {"soft_routing", "hard_routing", "distillation"}
     context_length = hp.routing_context_length if routed and hp.complexity_method in SCORE_ROUTING_METHODS else hp.sequence_length
     full_start = config.dates.train.resolved().start - timedelta(days=context_length)  # type: ignore[operator]
     full_end = config.dates.test.resolved().end
@@ -1366,7 +1432,13 @@ def prepare_regional_data(config, *, catalog=None, series_by_basin=None, audit_o
             series, config.camels_chem_features
         )
     loaded = tuple(basin for basin in relevant if basin in series)
-    attrs = {basin: ({} if config.benchmark.mode == "bafu_only" else catalog.get(basin).static_attributes) for basin in loaded}
+    attrs = {
+        basin: {
+            key: value for key, value in catalog.get(basin).static_attributes.items()
+            if key in _CAMELS_STATIC_FEATURES
+        } if config.benchmark.mode != "bafu_only" else {}
+        for basin in loaded
+    }
     if config.hyd_responses_root is not None:
         hyd = HYDResponses(config.hyd_responses_root)
         series = hyd.augment(series, config.hyd_responses_features)
@@ -1443,6 +1515,8 @@ def _test_predictions(model, data, config, seed, device, stacking_weight, detect
             ood_detector=detector,
             routing_features=(data.test.routing_features.to(device)
                               if data.test.routing_features is not None else None),
+            complex_basin_mask=(None if data.test.complex_basin_mask is None
+                                else data.test.complex_basin_mask.to(device)),
         )
         predicted = output.discharge.squeeze(-1).cpu() * data.discharge_scale
         if data.test.routing_features is not None and config.strategy.approach in routed_approaches:
@@ -1544,6 +1618,33 @@ def _calibrate_routing_budget(model, data, config, seed, device, original_thresh
     }
 
 
+def _build_regional_model(config, data, device, estimator=None) -> RoutedHydrologyModel:
+    hp = config.hyperparameters
+    _, sequence_length, feature_count = data.train.inputs.shape
+    static_dim = data.train.static_inputs.shape[1]
+    simple_kwargs, complex_kwargs = _architecture_kwargs(
+        config.model, sequence_length * feature_count + static_dim,
+    )
+    model = RoutedHydrologyModel(
+        data.feature_names, sequence_length, data.discharge_scale,
+        simple_kind=config.model.simple_expert,
+        complex_kind=config.model.complex_expert,
+        routing=("learned" if config.strategy.approach == "learned_gate"
+                 else hp.complexity_method if estimator is not None else "morse"),
+        complexity_estimator=estimator,
+        complexity_percentile=hp.complexity_percentile,
+        gate_temperature=hp.gate_temperature,
+        simple_kwargs=simple_kwargs,
+        complex_kwargs=complex_kwargs,
+        static_dim=static_dim,
+        learned_gate_hidden_dim=hp.learned_gate_hidden_size,
+        learned_gate_target_complex_fraction=(hp.learned_gate_target_complex_fraction
+            if config.strategy.approach == "learned_gate" else None),
+    )
+    model.configure_physics(config.physics.name, static_dim)
+    return model.to(device)
+
+
 def run_regional_experiment(
     config: RegionalExperimentConfig,
     progress_callback: ProgressCallback | None = None,
@@ -1551,8 +1652,9 @@ def run_regional_experiment(
     *,
     catalog: CAMELSCHCatalog | None = None,
     series_by_basin: Mapping[str, HydrologySeries] | None = None,
+    basin_routes: Mapping[str, bool] | None = None,
 ) -> ExperimentResult:
-    """Train one shared regional model per seed and predict selected targets."""
+    """Train one model per seed. With basin_routes, True selects the complex expert."""
     from .inference_noise import noisy_test_data, noise_evaluation
 
     started = time.perf_counter(); config.validate()
@@ -1563,12 +1665,19 @@ def run_regional_experiment(
     relevant = tuple(dict.fromkeys((*training, *config.basins.target_basins)))
     hp = config.hyperparameters
     budget_enabled = hp.routing_budget_loss_pct is not None
+    if basin_routes is not None:
+        if config.strategy.approach != "hard_routing" or budget_enabled:
+            raise ValueError("Fixed basin routes require hard_routing without routing budget calibration")
+        if set(basin_routes) != set(relevant) or any(type(route) is not bool for route in basin_routes.values()):
+            raise ValueError("Provide one boolean route for each training and target basin")
+        if {basin_routes[basin] for basin in training} != {False, True}:
+            raise ValueError("Fixed basin routing requires training basins for both experts")
     budget_levels = (0.0, hp.routing_budget_noise_level)
     noise_levels = sorted(set(hp.inference_noise_levels).union(budget_levels if budget_enabled else ()))
     reference_level = noise_levels[0]
     predictions_by_noise = {level: [] for level in noise_levels}
     routed_approaches = {"soft_routing", "hard_routing", "distillation"}
-    uses_complexity = config.strategy.approach in routed_approaches
+    uses_complexity = basin_routes is None and config.strategy.approach in routed_approaches
     estimator = None
     if uses_complexity and hp.complexity_method in SCORE_ROUTING_METHODS:
         estimator_kwargs = dict(embedding_dim=hp.embedding_dim, delay=hp.embedding_delay,
@@ -1579,9 +1688,23 @@ def run_regional_experiment(
             estimator_kwargs.update(theiler_window=hp.lyapunov_theiler_window,
                                     fit_horizon=hp.lyapunov_fit_horizon, min_r2=hp.lyapunov_min_r2)
         # Feature names are known after constructing the regional data below.
-    context_length = hp.routing_context_length if uses_complexity and hp.complexity_method in SCORE_ROUTING_METHODS else hp.sequence_length
-    catalog, data, series, provenance = prepare_regional_data(config, catalog=catalog, series_by_basin=series_by_basin)
+    catalog, data, series, provenance = prepare_regional_data(
+        config, catalog=catalog, series_by_basin=series_by_basin, fixed_basin_routing=basin_routes is not None,
+    )
     resolved = _resolved(config, data)
+    if basin_routes is not None:
+        if set(data.training_basins) != set(training) or set(data.target_basins) != set(config.basins.target_basins):
+            raise ValueError(f"Incomplete fixed routing cohort: {data.skipped_basins}")
+        splits = {}
+        for name in ("train", "validation", "test"):
+            split = getattr(data, name)
+            mask = torch.tensor([basin_routes[basin] for basin in split.basin_ids], dtype=torch.bool)
+            splits[name] = replace(split, complex_basin_mask=mask)
+        data = replace(data, **splits)
+        resolved["fixed_basin_routes"] = {
+            basin: config.model.complex_expert if route else config.model.simple_expert
+            for basin, route in basin_routes.items()
+        }
     if config.benchmark.mode != "none":
         from .benchmarks import manifest
         resolved["benchmark_manifest"] = manifest(config, data, series, provenance)
@@ -1631,6 +1754,12 @@ def run_regional_experiment(
     failures: list[str] = []
     routing_calibrations = []
     resolved["hyperparameters"]["device"] = str(device)
+    checkpoints = {}
+    standalone_mamba = (config.strategy.approach == "no_routing"
+                        and config.model.complex_expert in MAMBA_ARCHITECTURES
+                        and config.physics.name == "linear_reservoir"
+                        and hp.physics_weight == 0.)
+    training_digest = training_data_digest(data) if standalone_mamba else None
     parameter_count = 0
     for seed_index, seed in enumerate(config.hyperparameters.seeds):
         if _cancelled(cancellation_token): break
@@ -1644,29 +1773,7 @@ def run_regional_experiment(
                         predictions.extend(rows)
                 continue
             torch.manual_seed(seed)
-            simple_kwargs, complex_kwargs = _architecture_kwargs(config.model,
-                data.train.inputs.shape[1] * data.train.inputs.shape[2] + data.train.static_inputs.shape[1])
-
-            def build_model() -> RoutedHydrologyModel:
-                model = RoutedHydrologyModel(
-                    data.feature_names, data.train.inputs.shape[1], data.discharge_scale,
-                    simple_kind=config.model.simple_expert,
-                    complex_kind=config.model.complex_expert,
-                    routing=("learned" if config.strategy.approach == "learned_gate"
-                             else hp.complexity_method if estimator is not None else "morse"),
-                    complexity_estimator=estimator,
-                    complexity_percentile=config.hyperparameters.complexity_percentile,
-                    gate_temperature=config.hyperparameters.gate_temperature,
-                    simple_kwargs=simple_kwargs, complex_kwargs=complex_kwargs,
-                    static_dim=data.train.static_inputs.shape[1],
-                    learned_gate_hidden_dim=hp.learned_gate_hidden_size,
-                    learned_gate_target_complex_fraction=(hp.learned_gate_target_complex_fraction
-                        if config.strategy.approach == "learned_gate" else None),
-                )
-                model.configure_physics(config.physics.name, data.train.static_inputs.shape[1])
-                return model.to(device)
-
-            model = build_model()
+            model = _build_regional_model(config, data, device, estimator)
             if config.strategy.approach == "learned_gate":
                 resolved["learned_gate"] = {
                     "architecture": "linear_tanh_linear_sigmoid",
@@ -1714,6 +1821,15 @@ def run_regional_experiment(
                    data.feature_names)
             if _cancelled(cancellation_token): break
             model.eval()
+            if training_digest is not None:
+                state = {name: value.detach().cpu().clone()
+                         for name, value in model.complex_expert.state_dict().items()}
+                if not all(torch.isfinite(value).all() for value in state.values()):
+                    raise RuntimeError("Training produced non-finite Mamba weights")
+                checkpoints[seed] = {
+                    "contract": standalone_mamba_contract(config, seed, training_digest),
+                    "state_dict": state,
+                }
             with torch.no_grad():
                 if model.state_pinn is not None:
                     resolved["physics_contract"]["state_scales"] = model.state_pinn.state_scale.cpu().tolist()
@@ -1869,6 +1985,8 @@ def run_regional_experiment(
             })
     else: aggregate, routing = {}, {}
     routing["complexity_method"] = "none" if config.strategy.approach == "learned_gate" else hp.complexity_method
+    if basin_routes is not None:
+        routing.update(routing_method="fixed_basin", complexity_method="none")
     routing["complexity_routing_active"] = uses_complexity
     routing["learned_gate_active"] = config.strategy.approach == "learned_gate"
     if config.strategy.approach == "learned_gate":
@@ -1979,6 +2097,9 @@ def run_regional_experiment(
     result = ExperimentResult(predictions, aggregate, per_basin, routing, traces, extremes,
                               failures, resolved, parameter_count, time.perf_counter()-started,
                               _cancelled(cancellation_token))
+    result.checkpoints = checkpoints
+    if checkpoints:
+        resolved["checkpoint_seeds"] = sorted(checkpoints)
     result.drought_details = drought_details
     if config.forecast.mode == "rolling":
         for lead in sorted({item.lead_day for item in predictions}):
@@ -2079,12 +2200,20 @@ def write_result_artifacts(result: ExperimentResult, directory: str | Path | Non
         hanze_path = root / "hanze_evaluation.json"
         hanze_path.write_text(json.dumps(json_safe(result.hanze_details), indent=2, allow_nan=False), encoding="utf-8")
         drought_files["hanze"] = str(hanze_path)
+    checkpoint_files = {}
+    for seed, checkpoint in sorted(result.checkpoints.items()):
+        name = f"checkpoint_seed_{seed}"
+        path = root / f"{name}.pt"
+        torch.save(checkpoint, path)
+        checkpoint_files[name] = str(path)
     archive = root/"regional_experiment.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-        for path in (predictions_path, metrics_path, config_path, *(Path(value) for value in drought_files.values())):
+        for path in (predictions_path, metrics_path, config_path,
+                     *(Path(value) for value in (*drought_files.values(), *checkpoint_files.values()))):
             bundle.write(path, path.name)
     result.artifact_paths = {"predictions":str(predictions_path), "metrics":str(metrics_path),
-                             "config":str(config_path), "archive":str(archive), **drought_files}
+                             "config":str(config_path), "archive":str(archive),
+                             **drought_files, **checkpoint_files}
     return result.artifact_paths
 
 

@@ -345,6 +345,44 @@ class APITests(unittest.TestCase):
         self.assertNotEqual(result.inference_noise_predictions[0.0][0].predicted_mm_day,
                             result.inference_noise_predictions[0.2][0].predicted_mm_day)
 
+    def test_standalone_mamba_checkpoint_survives_worker_and_remote_save(self):
+        body = payload()
+        body["config"]["model"].update(
+            complex_expert="mamba2", mamba_hidden_size=4, mamba_layers=1,
+            mamba_feed_forward_size=8, mamba_state_size=4, mamba_head_dim=4,
+        )
+        body["config"]["hyperparameters"]["physics_weight"] = 0.
+        executor = RemoteExecutor("http://testserver", "ch", token="test-token")
+
+        def request(method, path, payload=None, *, key=None, binary=False):
+            headers = {"Idempotency-Key": key} if key else {}
+            response = self.client.request(method, "/api/v1" + path, json=payload, headers=headers)
+            self.assertLess(response.status_code, 400, response.text)
+            if method == "POST" and path == "/experiments":
+                self.process_next()
+            return response.content if binary else response.json()
+
+        executor.request = request
+        config = self.application.experiment_config(ExperimentRequest.model_validate(body).model_dump(mode="json"))
+        with patch("complexity_ensemble.remote.time.sleep"):
+            result = execute_experiment(config, executor=executor)
+        run_id = result.resolved_config["api_run_id"]
+        self.assertEqual(list(result.checkpoints), [0])
+        stored = self.application.runs.get(run_id)
+        checkpoint = stored.path / "checkpoint_seed_0.pt"
+        self.assertTrue(checkpoint.is_file())
+        self.assertEqual(result.checkpoints[0]["contract"]["model"]["complex_expert"], "mamba2")
+        response = self.client.get(f"/api/v1/runs/{run_id}/artifacts/archive")
+        with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+            self.assertEqual(bundle.read(checkpoint.name), checkpoint.read_bytes())
+        from complexity_ensemble.result_registry import save_run
+        local = save_run(result, self.settings.storage_dir / "local-copy")
+        with (local.path / checkpoint.name).open("rb") as source:
+            restored = torch.load(source, map_location="cpu", weights_only=True)
+        self.assertEqual(restored["contract"], result.checkpoints[0]["contract"])
+        for key, tensor in result.checkpoints[0]["state_dict"].items():
+            torch.testing.assert_close(restored["state_dict"][key], tensor)
+
     def test_remote_queued_cancellation_returns_a_renderable_empty_result(self):
         executor = RemoteExecutor("http://testserver", "ch")
         executor.request = lambda *a, **k: {"job_id": "cancelled", "status": "cancelled", "result": None}

@@ -17,7 +17,6 @@ CANONICAL_COLUMNS = {
     "temperature": "temperature_c",
     "pet": "pet_mm_day",
 }
-LANDCOVER_COLUMNS = ("crop", "grass", "forest", "urban", "ice")
 
 
 @dataclass(frozen=True)
@@ -95,41 +94,18 @@ def _series_from_records(
     )
 
 
-def _load_landcover(root: Path, basin_id: str) -> dict[int, tuple[float, ...]]:
-    path = root / "annual_timeseries" / f"CAMELS_CH_annual_data_{basin_id}.csv"
-    if not path.exists():
-        return {}
-    result: dict[int, tuple[float, ...]] = {}
-    for row in _read_rows(path):
-        values = (
-            _finite_float(row, "crop_perc"),
-            _finite_float(row, "grass_perc"),
-            sum(
-                value or 0.0
-                for value in (
-                    _finite_float(row, "dwood_perc"),
-                    _finite_float(row, "mix_wood_perc"),
-                    _finite_float(row, "ewood_perc"),
-                )
-            ),
-            _finite_float(row, "urban_perc"),
-            _finite_float(row, "ice_perc"),
-        )
-        if all(value is not None for value in values):
-            result[int(row["year"])] = tuple(float(value) / 100.0 for value in values)
-    return result
-
-
 def load_camels_ch(
     root: str | Path,
     basin_id: str = "2011",
     *,
     start: str | None = "2000-01-01",
     end: str | None = "2020-12-31",
-    include_landcover: bool = True,
+    include_landcover: bool = False,
     allow_missing_discharge: bool = False,
 ) -> HydrologySeries:
     """Load observed specific discharge and simulation-based meteorological forcing."""
+    if include_landcover:
+        raise ValueError("CAMELS-CH interpolated annual land cover uses later surveys")
     root = Path(root)
     observed_path = root / "timeseries" / "observation_based" / f"CAMELS_CH_obs_based_{basin_id}.csv"
     simulated_path = root / "timeseries" / "simulation_based" / f"CAMELS_CH_sim_based_{basin_id}.csv"
@@ -143,10 +119,7 @@ def load_camels_ch(
         _parse_date(row["date"]): _finite_float(row, "discharge_spec(mm/d)")
         for row in _read_rows(observed_path)
     }
-    landcover = _load_landcover(root, basin_id) if include_landcover else {}
-    forcing_names = ["precipitation", "temperature", "pet"]
-    if include_landcover:
-        forcing_names.extend(f"landcover_{name}" for name in LANDCOVER_COLUMNS)
+    forcing_names = ("precipitation", "temperature", "pet")
     start_date = _parse_date(start) if start else None
     end_date = _parse_date(end) if end else None
     records = []
@@ -160,11 +133,6 @@ def load_camels_ch(
             _finite_float(row, "temperature_sim(degC)"),
             _finite_float(row, "pet_sim(mm/d)"),
         ]
-        if include_landcover:
-            cover = landcover.get(day.year)
-            if cover is None:
-                continue
-            values.extend(cover)
         if any(value is None for value in values):
             continue
         if discharge is None or discharge < 0.0:

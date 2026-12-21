@@ -1,7 +1,7 @@
 """Reproducible sensor noise and summaries across inference conditions."""
 from dataclasses import replace
 from datetime import timedelta
-from math import isfinite
+from math import isfinite, sqrt
 from statistics import mean, median
 
 import torch
@@ -10,15 +10,24 @@ from .hydrology_comparison import _metrics
 
 
 METRICS = ("nse", "kge", "rmse_mm_day")
+NOISE_DEFAULT_RHO = {"gaussian": 0., "ar1": .7, "rainfall-lognormal": .5, "discharge-lognormal": .9}
+MULTIPLICATIVE_FEATURE = {"rainfall-lognormal": "precipitation", "discharge-lognormal": "previous_discharge"}
 
 
-def noisy_test_data(data, level, seed, *, estimator=None, batch_size=64):
+def default_noise_features(names):
+    return tuple(name for name in names if name not in ("day_sin", "day_cos") and not name.endswith("_available"))
+
+
+def noisy_test_data(data, level, seed, *, estimator=None, batch_size=64, temporal_correlation=0.):
     """One Gaussian draw per basin/day/feature, shared by overlapping windows.
 
     Levels are standard deviations in training-standardized units. Calendar,
     availability flags, static attributes, missing values and targets stay fixed.
     The same unit draws are scaled for each level, making comparisons paired.
+    Optional stationary AR(1) errors keep the same marginal standard deviation.
     """
+    if not 0 <= temporal_correlation < 1:
+        raise ValueError("temporal_correlation must be in [0, 1)")
     if level == 0:
         return data
     split = data.test
@@ -33,7 +42,17 @@ def noisy_test_data(data, level, seed, *, estimator=None, batch_size=64):
         length = max(inputs.shape[1], history.shape[1] if history is not None else 0)
         first = min(split.target_dates[i] for i in rows) - timedelta(days=length)
         last = max(split.target_dates[i] for i in rows)
-        draws = torch.randn(((last - first).days, len(names)), generator=generator) * mask * level
+        draws = torch.randn(((last - first).days, len(names)), generator=generator)
+        if temporal_correlation:
+            from scipy.signal import lfilter
+
+            rho = temporal_correlation
+            # The first draw already has the stationary marginal distribution.
+            samples = draws.numpy()
+            if len(samples) > 1:
+                samples[1:], _ = lfilter([sqrt(1 - rho**2)], [1., -rho], samples[1:], axis=0,
+                                        zi=rho * samples[:1])
+        draws = draws * mask * level
         ends = torch.tensor([(split.target_dates[i] - first).days for i in rows])
         for values, original in ((inputs, split.inputs), (history, split.routing_inputs)):
             if values is None:
@@ -55,6 +74,39 @@ def noisy_test_data(data, level, seed, *, estimator=None, batch_size=64):
                               for i in range(0, len(history), batch_size)])
     return replace(data, test=replace(split, inputs=inputs, physical_inputs=physical,
                                      routing_inputs=history, routing_features=features))
+
+
+def multiplicative_reference_rms(data, feature):
+    column = data.feature_names.index(feature)
+    train_values = data.train.physical_inputs[..., column]
+    if (train_values < 0).any() or (data.test.physical_inputs[..., column] < 0).any():
+        raise ValueError(f"Lognormal perturbations require nonnegative {feature}")
+    reference_rms = float(train_values.square().mean().sqrt() / data.feature_scale[column])
+    if not isfinite(reference_rms) or reference_rms <= 0:
+        raise ValueError(f"Cannot calibrate multiplicative noise for {feature}")
+    return reference_rms
+
+
+def perturb(data, level, seed, features, *, rho=0., log_sd=None):
+    if level == 0:
+        return data
+    noisy = noisy_test_data(data, level if log_sd is None else 1., seed, temporal_correlation=rho)
+    if log_sd is not None:
+        column = data.feature_names.index(features[0])
+        latent = noisy.test.inputs[..., column] - data.test.inputs[..., column]
+        # Mean-one factors preserve dry days and scale errors with the signal.
+        physical = data.test.physical_inputs.clone()
+        physical[..., column] *= torch.exp(log_sd * latent - .5 * log_sd**2)
+        inputs = data.test.inputs.clone()
+        inputs[..., column] = (physical[..., column] - data.feature_mean[column]) / data.feature_scale[column]
+        return replace(data, test=replace(data.test, inputs=inputs, physical_inputs=physical))
+    if set(features) == set(default_noise_features(data.feature_names)):
+        return noisy
+    mask = torch.tensor([name in features for name in data.feature_names])
+    return replace(noisy, test=replace(noisy.test,
+        inputs=torch.where(mask, noisy.test.inputs, data.test.inputs),
+        physical_inputs=torch.where(mask, noisy.test.physical_inputs, data.test.physical_inputs),
+    ))
 
 
 def prediction_metrics(rows):

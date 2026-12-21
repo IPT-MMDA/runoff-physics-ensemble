@@ -58,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--basin", default="2011")
     parser.add_argument("--start", default="2000-01-01")
     parser.add_argument("--end", default="2020-12-31")
-    parser.add_argument("--without-landcover", action="store_true")
+    parser.add_argument("--without-landcover", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--sequence-length", type=int, default=30)
     parser.add_argument(
         "--approaches",
@@ -145,7 +145,6 @@ def main() -> None:
             args.basin,
             start=args.start,
             end=args.end,
-            include_landcover=not args.without_landcover,
         )
     else:
         if args.csv is None:
@@ -168,7 +167,7 @@ def main() -> None:
             "basin": args.basin,
             "start": args.start,
             "end": args.end,
-            "include_landcover": not args.without_landcover,
+            "include_landcover": False,
             "sequence_length": args.sequence_length,
         },
         "comparison": asdict(config),

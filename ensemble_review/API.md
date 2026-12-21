@@ -207,8 +207,9 @@ prediction rows by basin and target date across seeds. Replay uses the same
 existing aggregation behavior as the UI.
 
 Unavailable or non-finite result metrics are JSON `null`. Replay's illustrative
-bucket remains uncalibrated and distinct from trained model storage. Rolling
-forecasts retain the existing perfect-weather hindcast semantics.
+bucket remains uncalibrated and distinct from trained model storage. New
+rolling forecasts record `rolling_observations: "issue_day_persistence"` in
+the resolved configuration.
 
 Errors use `{code, message, details}`. Invalid input returns 422, missing
 resources 404, authentication failures 401, and state/idempotency conflicts 409.

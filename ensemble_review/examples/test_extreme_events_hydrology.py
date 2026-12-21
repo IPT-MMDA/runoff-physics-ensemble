@@ -336,7 +336,7 @@ def main() -> None:
     parser.add_argument("--basin", default="2011")
     parser.add_argument("--start", default="2000-01-01")
     parser.add_argument("--end", default="2020-12-31")
-    parser.add_argument("--without-landcover", action="store_true")
+    parser.add_argument("--without-landcover", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--sequence-length", type=int, default=30)
     parser.add_argument("--quantile", type=float, default=0.95)
     parser.add_argument("--architectures", default="mlp,pinnmamba")
@@ -360,7 +360,6 @@ def main() -> None:
             args.basin,
             start=args.start,
             end=args.end,
-            include_landcover=not args.without_landcover,
         )
     else:
         if args.csv is None:

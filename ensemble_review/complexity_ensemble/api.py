@@ -342,9 +342,8 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
 
     @router.get("/case-studies/kan/defaults")
     def case_study_defaults():
-        from .kan_case_study import case_study_tab_defaults, COMPARISON_MODELS, KAN_COHORT_PRESETS
-        return {"config": case_study_tab_defaults(), "comparison_models": list(COMPARISON_MODELS),
-                "cohort_presets": KAN_COHORT_PRESETS,
+        from .kan_case_study import CaseStudyConfig, COMPARISON_MODELS
+        return {"config": asdict(CaseStudyConfig()), "comparison_models": list(COMPARISON_MODELS),
                 "schema": CaseStudyRequest.model_json_schema()}
 
     @router.get("/case-studies/kan")
@@ -513,8 +512,9 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
             path = Path(handle.name)
             try:
                 with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
+                    run = application.runs.get(run_id)
                     keys = ["predictions", "metrics"]
-                    if application.runs.get(run_id).inference_noise_evaluation:
+                    if run.inference_noise_evaluation:
                         keys.append("inference_noise_evaluation")
                         try:
                             application.runs.artifact(run_id, "inference_noise_predictions")
@@ -522,8 +522,9 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
                             pass
                         else:
                             keys.append("inference_noise_predictions")
-                    if application.runs.get(run_id).config.get("extremes", {}).get("mode") == "drought":
+                    if run.config.get("extremes", {}).get("mode") == "drought":
                         keys.extend(("drought_metrics", "drought_days", "drought_events"))
+                    keys.extend(f"checkpoint_seed_{seed}" for seed in run.config.get("checkpoint_seeds", ()))
                     for key in keys:
                         file = application.runs.artifact(run_id, key)
                         bundle.write(file, file.name)
@@ -534,7 +535,7 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
                         hanze_report = {"status": "error"}
                     if hanze_report.get("status") == "available":
                         bundle.writestr("hanze_evaluation.json", json.dumps(json_safe(hanze_report), allow_nan=False))
-                    bundle.writestr("config.json", json.dumps(public_config(application.runs.get(run_id).config), allow_nan=False))
+                    bundle.writestr("config.json", json.dumps(public_config(run.config), allow_nan=False))
             except BaseException:
                 path.unlink(missing_ok=True)
                 raise
@@ -542,10 +543,9 @@ def create_app(settings: ServerSettings, *, application=None, store=None):
                                 background=BackgroundTask(path.unlink, missing_ok=True))
         if name == "benchmark_manifest":
             return JSONResponse(json_safe(application.runs.get(run_id).config.get("benchmark_manifest", {})))
-        suffix = "json" if name == "inference_noise_evaluation" else "csv"
-        media_type = "application/json" if suffix == "json" else "text/csv"
-        return FileResponse(application.runs.artifact(run_id, name), media_type=media_type,
-                            filename=f"{name}.{suffix}")
+        file = application.runs.artifact(run_id, name)
+        media_type = {".json": "application/json", ".pt": "application/octet-stream"}.get(file.suffix, "text/csv")
+        return FileResponse(file, media_type=media_type, filename=file.name)
 
     @router.post("/comparisons")
     def comparison(body: ComparisonRequest):

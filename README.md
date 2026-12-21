@@ -58,8 +58,11 @@ snow features include the Swiss-area fraction for border catchments.
 Launch with `--hyd-responses-root ../datasets/HYD_RESPONSES` or set
 `HYD_RESPONSES_ROOT` to pre-enable the integration. Saved configurations use
 `hyd_responses_root`, `hyd_responses_features`, and `hyd_responses_static`.
-For rolling forecasts, CAMELS-CH and HYD-RESPONSES water states are held at
-their issue-day values rather than reading later state observations.
+Regional static inputs are restricted to approved terrain, soil and geology
+fields from known source tables. Full-record hydrology and climate summaries
+and undated land-cover, glacier and infrastructure inventories are excluded.
+The daily CAMELS-CH loader also excludes annual land-cover series interpolated
+using later surveys.
 
 Rolling inference batches independent forecast windows using **Batch size**
 (`hyperparameters.batch_size`, default 64). Within each window, forecast days
@@ -115,8 +118,8 @@ per-prediction weights shown in the routing chart.
 The replay's **input-to-prediction diagram** shows which dates feed each
 forecast and which day's discharge is predicted. Its separate teaching bucket
 is uncalibrated and does not show the trained model's internal water storage.
-Rolling forecasts use historical weather after the issue date, so they are
-perfect-weather hindcasts rather than operational weather forecasts.
+Rolling forecasts hold weather and other observed predictors at their issue-day
+values, advance calendar features, and feed back predicted discharge.
 
 ## Install
 
@@ -585,6 +588,34 @@ complex-expert parameter budgets. It uses direct supervised training with
 auxiliary physics network). Dates, cohorts, epochs, seeds, training noise,
 inference-noise levels, forecast policy, and optional datasets come from your
 saved regional configuration. Use multiple seeds, e.g. `[0, 1, 2]`.
+
+Saved standalone Mamba-1/2/3 runs with physics loss disabled include
+`checkpoint_seed_<seed>.pt` with their forecasts and metrics. The CLI saves
+these with `--save-results true`, and Studio includes them in its run archive.
+The shared experiment library contains one checkpoint-backed run, the
+December 20, 2026 seed-0 Mamba-2 run. Its portable configuration, trained
+weights, and original metrics are in
+[`artifacts/experiments/20261220T164930Z-0d62719e0a-d1064e`](artifacts/experiments/20261220T164930Z-0d62719e0a-d1064e).
+Use the matching CAMELS-CH dataset to evaluate it on 100 unseen basins without
+retraining:
+
+```bash
+python -m ensemble_review.examples.evaluate_mamba_basin_holdout \
+  --config artifacts/experiments/20261220T164930Z-0d62719e0a-d1064e/config.json \
+  --data-root /path/to/CAMELS-CH
+```
+
+The evaluator keeps the original training cohort and dates, verifies the
+checkpoint against the prepared training data, and excludes the original
+training and target basins. Add `--test-start 2020-02-01 --test-end 2020-02-14`
+to evaluate both unseen basins and dates after the saved run's test period.
+Use `--plan-only` to check coverage first. Evaluation outputs default to the
+local, Git-ignored `artifacts/hydrology/mamba_holdout` directory.
+
+Add `--noise-levels 0 0.1 0.3 0.5` to evaluate independent Gaussian noise,
+additive AR(1), lognormal rainfall noise, and lognormal discharge noise.
+The sweep shares one clean baseline and saves one result per noise type.
+Use `--noise-types ar1 rainfall-lognormal discharge-lognormal` to select a subset.
 
 Preview the configurations and parameter counts without training:
 

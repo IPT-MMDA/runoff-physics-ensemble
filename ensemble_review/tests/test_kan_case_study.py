@@ -21,13 +21,11 @@ from complexity_ensemble.kan_case_study import (
     case_study_hardware, config_from_dict,
     COMPARISON_MODELS, DEFAULT_COMPARISON_MODELS, kan_discovery_profiles,
     BASE_SYMBOLIC_LIBRARY, COMPLEX_SYMBOLIC_LIBRARY,
-    _train_source_teacher,
-    KAN_COHORT_PRESETS, COHORT_ROLES, apply_cohort_preset, cohort_preset_selected, case_study_tab_defaults,
 )
 
 
 def small_config():
-    return CaseStudyConfig(observation_policy="first_n", source_basins=("source",), validation_basins=("validation",),
+    return CaseStudyConfig(source_basins=("source",), validation_basins=("validation",),
         target_basins=("target",), train_start="2001-01-09", train_end="2001-01-30",
         validation_start="2001-01-31", validation_end="2001-02-10",
         test_start="2001-02-11", test_end="2001-02-25", warmup_days=8,
@@ -35,8 +33,7 @@ def small_config():
         adaptation_epochs=2, teacher_width=3, kan_candidates=1, kan_steps=3,
         kan_hidden=1, max_formula_ops=1000, max_distillation_samples_per_basin=15, device="cpu", selected_models=("kan_pure", "kan_tuned"),
         sequence_length=3, neural_epochs=1, neural_batch_size=128, mlp_widths=(4,),
-        mamba_hidden_size=4, mamba_feed_forward_size=8, lstm_hidden_size=4,
-        benchmark_iterations=2, benchmark_population=2)
+        mamba_hidden_size=4, mamba_feed_forward_size=8, lstm_hidden_size=4)
 
 
 def synthetic_series():
@@ -54,103 +51,8 @@ def synthetic_series():
 
 
 class ProcessTests(unittest.TestCase):
-    def test_cohort_presets_combine_remove_and_preserve_manual_choices(self):
-        self.assertEqual(len(KAN_COHORT_PRESETS), 4)
-        all_ids = [b for preset in KAN_COHORT_PRESETS[:3] for role in COHORT_ROLES for b in preset[role]]
-        self.assertEqual(len(all_ids), 51)
-        self.assertEqual(len(set(all_ids)), 51)
-        self.assertEqual(KAN_COHORT_PRESETS[1]["validation_basins"], ["2063", "2085", "2106", "2119", "2160"])
-        available = set(all_ids) | {"manual"}
-        cohorts = {role: list(case_study_tab_defaults()[role]) for role in COHORT_ROLES}
-        cohorts["source_basins"].append("manual")
-        combined = apply_cohort_preset("set_2", True, cohorts, available)
-        self.assertEqual([len(combined[r]) for r in COHORT_ROLES], [19, 10, 6])
-        self.assertTrue(cohort_preset_selected(KAN_COHORT_PRESETS[0], combined))
-        self.assertTrue(cohort_preset_selected(KAN_COHORT_PRESETS[1], combined))
-        only_second = apply_cohort_preset("set_1", False, combined, available)
-        self.assertEqual(only_second["source_basins"], ["manual", *KAN_COHORT_PRESETS[1]["source_basins"]])
-        self.assertEqual(only_second["target_basins"], KAN_COHORT_PRESETS[1]["target_basins"])
-        # Manual role conflicts are corrected by applying the preset.
-        only_second["source_basins"].append("2155")
-        corrected = apply_cohort_preset("set_3", True, only_second, available)
-        self.assertNotIn("2155", corrected["source_basins"])
-        self.assertIn("2155", corrected["target_basins"])
-        self.assertTrue(cohort_preset_selected(KAN_COHORT_PRESETS[2], corrected))
-        corrected["target_basins"].remove("2155")
-        self.assertFalse(cohort_preset_selected(KAN_COHORT_PRESETS[2], corrected))
-        with self.assertRaisesRegex(ValueError, "unavailable"):
-            apply_cohort_preset("set_3", True, cohorts, available - {"2155"})
-        self.assertEqual(case_study_tab_defaults()["source_basins"], KAN_COHORT_PRESETS[0]["source_basins"])
-        self.assertEqual(CaseStudyConfig().source_basins, ())
-
-    def test_hydropower_split_matches_main_pool_and_shuffle_changes_roles(self):
-        import random
-        from complexity_ensemble.hydropower_cohort import HYDROPOWER_50_BASINS
-        from complexity_ensemble.kan_case_study import shuffle_hydropower_split
-        available = set(HYDROPOWER_50_BASINS)
-        preset = KAN_COHORT_PRESETS[3]
-        initial = apply_cohort_preset("set_4", True, case_study_tab_defaults(), available)
-        self.assertEqual([len(initial[r]) for r in COHORT_ROLES], [35, 10, 5])
-        for seed in range(10):
-            shuffled = shuffle_hydropower_split(initial, available, rng=random.Random(seed))
-            ids = [b for role in COHORT_ROLES for b in shuffled[role]]
-            self.assertEqual(len(ids), 50)
-            self.assertEqual(set(ids), available)
-            self.assertEqual([len(shuffled[r]) for r in COHORT_ROLES], [35, 10, 5])
-            self.assertTrue(cohort_preset_selected(preset, shuffled))
-            self.assertTrue(any(set(initial[r]) != set(shuffled[r]) for r in COHORT_ROLES))
-        class NoShuffle:
-            def shuffle(self, basins):
-                pass
-        changed = shuffle_hydropower_split(initial, available, rng=NoShuffle())
-        self.assertNotEqual(set(initial["target_basins"]), set(changed["target_basins"]))
-        with self.assertRaisesRegex(ValueError, "unavailable"):
-            shuffle_hydropower_split(initial, available - {HYDROPOWER_50_BASINS[0]})
-
-    def test_diversion_partitions_overflow_conserves_water_and_has_gradients(self):
-        raw = [0., -1., 0., math.log(.75/.25), math.log(math.expm1(2.))]
-        parameters = BasinParameters(raw)
-        forcing = torch.tensor([[4., 5., 0.], [1500., 5., 0.], [0., 5., 0.]])
-        rows, _, _ = simulate(forcing, ReservoirFlux(), parameters)
-        self.assertEqual(rows.shape, (3, 7))
-        gauged, diverted, generated = rows[:, 0], rows[:, 5], rows[:, 6]
-        self.assertTrue(torch.allclose(gauged + diverted, generated))
-        self.assertTrue(torch.allclose(diverted, torch.minimum(.75 * generated, torch.tensor(2.))))
-        self.assertGreater(float(generated[1].detach()), 900.)  # Includes bucket overflow.
-        self.assertAlmostEqual(float(diverted[1].detach()), 2., places=5)
-        self.assertTrue((gauged >= 0).all())
-        self.assertTrue((diverted >= 0).all())
-        self.assertLess(float(rows[:, 4].detach().abs().max()), 2e-4)
-        gauged.sum().backward()
-        self.assertTrue(torch.isfinite(parameters.raw.grad).all())
-        self.assertNotEqual(float(parameters.raw.grad[3]), 0.)
-        self.assertNotEqual(float(parameters.raw.grad[4]), 0.)
-
-    def test_zero_diversion_reproduces_standard_simulator_and_exported_parameters(self):
-        forcing = synthetic_series()["source"].forcings
-        standard = BasinParameters([0., -1., 0.])
-        bypass = BasinParameters([0., -1., 0., -1000., 2.])
-        with torch.no_grad():
-            original, original_x, _ = simulate(forcing, ReservoirFlux(), standard)
-            rows, x, _ = simulate(forcing, ReservoirFlux(), bypass)
-        self.assertTrue(torch.equal(rows[:, :5], original))
-        self.assertTrue(torch.equal(x, original_x))
-        self.assertTrue(torch.equal(rows[:, 6], original[:, 0]))
-        self.assertTrue((rows[:, 5] == 0).all())
-        self.assertEqual(len(BasinParameters().report()), 3)
-        enabled = BasinParameters(diversion_enabled=True)
-        self.assertEqual(len(enabled.report()), 5)
-        self.assertAlmostEqual(enabled.report()["diversion_fraction"], .1, places=6)
-        self.assertAlmostEqual(enabled.report()["diversion_capacity_mm_day"], 5., places=6)
-        restored = BasinParameters(enabled.raw.detach().tolist())
-        self.assertEqual(restored.report(), enabled.report())
-        with self.assertRaises(ValueError):
-            BasinParameters([0., -1., 0.], diversion_enabled=True)
-        with self.assertRaisesRegex(ValueError, "boolean"):
-            replace(small_config(), diversion_enabled="false").validate()
-
     def test_comparison_model_selection_and_required_cohorts(self):
-        self.assertEqual(len(COMPARISON_MODELS), 22)
+        self.assertEqual(len(COMPARISON_MODELS), 12)
         self.assertNotIn("kan_complex", DEFAULT_COMPARISON_MODELS)
         for selection in ((), ("mlp_bad_scope",), ("kan_pure", "kan_pure")):
             with self.assertRaisesRegex(ValueError, "comparison model"):
@@ -292,15 +194,6 @@ class ProcessTests(unittest.TestCase):
 
 
 class NeuralComparisonTests(unittest.TestCase):
-    def test_classical_mamba_all_training_scopes(self):
-        config = replace(small_config(), validation_basins=(), observation_budgets=(3,),
-            selected_models=("mamba_source_target", "mamba_target_target", "mamba_mixed_target"))
-        result = run_case_study(config, series_by_basin=synthetic_series())
-        self.assertEqual({row["method"] for row in result["metrics"]}, set(config.selected_models))
-        self.assertEqual(len(result["model_fits"]), 3)
-        self.assertEqual(result["equations"], [])
-        json.dumps(result, allow_nan=False)
-
     def test_scopes_pool_all_target_budgets_and_reuse_source_fit(self):
         series = synthetic_series()
         series["second_target"] = replace(series["target"], basin_id="second_target")
@@ -348,116 +241,6 @@ class NeuralComparisonTests(unittest.TestCase):
         self.assertNotEqual(first["metrics"][0]["rmse_mm_day"], second["metrics"][0]["rmse_mm_day"])
 
 
-class FeatureIsolationTests(unittest.TestCase):
-    def test_diversion_pipeline_calibrates_five_coefficients_without_hidden_labels(self):
-        config = replace(small_config(), selected_models=("mlp_source_target",), feature_isolation=True,
-                         diversion_enabled=True, observation_policy="monthly_week")
-        series = synthetic_series()
-        seen = set()
-        def observe(forcing, flux, parameters, **kwargs):
-            seen.add(parameters.raw.numel())
-            return simulate(forcing, flux, parameters, **kwargs)
-        with patch("complexity_ensemble.kan_case_study.simulate", side_effect=observe):
-            first = run_case_study(config, series_by_basin=series)
-        self.assertEqual(seen, {5})
-        self.assertEqual(first["local_parameter_count"], 5)
-        self.assertEqual(first["process_backbone"], "capacity_limited_diversion")
-        self.assertEqual(len(first["parameter_names"]), 5)
-        for row in first["metrics"]:
-            if row["method"].startswith("mlp_process"):
-                self.assertEqual(len(row["local_parameters"]), 5)
-                self.assertEqual(row["local_trainable_parameters"], 5 if row["method"].endswith("_tuned") else 0)
-                self.assertLess(row["max_abs_water_balance_mm"], 1e-3)
-        for row in first["predictions"]:
-            if row["method"].startswith("mlp_process"):
-                self.assertAlmostEqual(row["generated_runoff_mm"], row["predicted_mm_day"] + row["diversion_mm"], places=5)
-            else:
-                self.assertIsNone(row["diversion_mm"])
-        fitted = next(f for f in first["model_fits"] if f.get("pipeline") == "feature_isolation")
-        self.assertEqual(len(fitted["initial_raw_parameters"]), 5)
-        self.assertTrue(all(len(p) == 5 for p in fitted["source_parameters"].values()))
-        # Only the allowed monthly labels can affect teacher/adaptation/predictions.
-        allowed = prepare_data(config, series_by_basin=series)["target"].train
-        q = series["target"].discharge.clone()
-        q[~allowed] = q[~allowed] * 11 + 50
-        series["target"] = replace(series["target"], discharge=q)
-        second = run_case_study(config, series_by_basin=series)
-        self.assertEqual(first["model_fits"], second["model_fits"])
-        self.assertEqual(first["traces"], second["traces"])
-        self.assertEqual([r["predicted_mm_day"] for r in first["predictions"]],
-                         [r["predicted_mm_day"] for r in second["predictions"]])
-        with tempfile.TemporaryDirectory() as folder:
-            with zipfile.ZipFile(save_case_study(first, folder)) as archive:
-                self.assertIn("diversion_mm", archive.read("predictions.csv").decode())
-                self.assertIn("generated_runoff_mm", archive.read("predictions.csv").decode())
-                restored = json.loads(archive.read("case_study.json"))
-                self.assertEqual(restored["local_parameter_count"], 5)
-
-    def test_standalone_process_mlp_uses_shared_simulator_without_pykan(self):
-        config = replace(small_config(), selected_models=(), feature_isolation=True)
-        seen = []
-        def observe(forcing, flux, parameters, **kwargs):
-            seen.append(type(flux))
-            return simulate(forcing, flux, parameters, **kwargs)
-        with patch("complexity_ensemble.kan_case_study.importlib.util.find_spec", return_value=None), \
-             patch("complexity_ensemble.kan_case_study.simulate", side_effect=observe):
-            result = run_case_study(config, series_by_basin=synthetic_series())
-        self.assertEqual(set(seen), {NeuralFlux})
-        self.assertEqual(result["equations"], [])
-        self.assertEqual(result["hardware"]["kan_fitting"], "not_used")
-        self.assertEqual({r["method"] for r in result["metrics"]}, {"mlp_process_pure", "mlp_process_tuned"})
-        self.assertEqual(len(result["model_fits"]), 1)
-        fitted = result["model_fits"][0]
-        self.assertEqual(fitted["training_labels"], {"source": 22})
-        self.assertEqual(fitted["feature_names"], ["storage/capacity", "liquid/capacity", "pet/capacity"])
-        # The exported frozen MLP and source prior reconstruct the unadapted rollout.
-        teacher = NeuralFlux(fitted["teacher_width"])
-        teacher.load_state_dict({k: torch.tensor(v) for k, v in fitted["state_dict"].items()})
-        data = prepare_data(config, series_by_basin=synthetic_series())["target"]
-        with torch.no_grad():
-            rows, _, _ = simulate(data.forcing, teacher, BasinParameters(fitted["initial_raw_parameters"]))
-        predictions = [r["predicted_mm_day"] for r in result["predictions"]
-                       if r["method"] == "mlp_process_pure" and r["budget"] == 3]
-        self.assertEqual(predictions, rows[data.test, 0].tolist())
-        for row in result["metrics"]:
-            adapted = row["method"].endswith("_tuned")
-            self.assertEqual(row["local_trainable_parameters"], 3 if adapted else 0)
-            self.assertEqual(row["calibration_last"],
-                ("2001-01-11" if row["budget"] == 3 else "2001-01-14") if adapted else None)
-            self.assertLess(row["max_abs_water_balance_mm"], 1e-3)
-        with tempfile.TemporaryDirectory() as folder:
-            archive = save_case_study(result, folder)
-            with zipfile.ZipFile(archive) as bundle:
-                restored = json.loads(bundle.read("case_study.json"))
-                self.assertTrue(restored["config"]["feature_isolation"])
-                self.assertEqual(len(restored["model_fits"]), 1)
-
-    def test_monthly_hidden_labels_do_not_change_process_mlp_predictions(self):
-        config = replace(small_config(), selected_models=(), feature_isolation=True,
-                         observation_policy="monthly_week")
-        series = synthetic_series()
-        first = run_case_study(config, series_by_basin=series)
-        data = prepare_data(config, series_by_basin=series)["target"]
-        q = series["target"].discharge.clone()
-        q[~data.train] = q[~data.train] * 9 + 100
-        series["target"] = replace(series["target"], discharge=q)
-        second = run_case_study(config, series_by_basin=series)
-        self.assertEqual(first["model_fits"], second["model_fits"])
-        self.assertEqual(first["traces"], second["traces"])
-        self.assertEqual([r["predicted_mm_day"] for r in first["predictions"]],
-                         [r["predicted_mm_day"] for r in second["predictions"]])
-        self.assertTrue(all(r["budget"] == 6 for r in first["metrics"]))
-
-    def test_feature_pipeline_validates_cohorts_and_boolean(self):
-        config = replace(small_config(), selected_models=(), feature_isolation=True)
-        self.assertFalse(config.needs_kan())
-        self.assertTrue(config.needs_teacher())
-        self.assertTrue(config.needs_target_labels())
-        for changes in ({"source_basins": ()}, {"validation_basins": ()}, {"feature_isolation": "false"}):
-            with self.assertRaises(ValueError):
-                replace(config, **changes).validate()
-
-
 @unittest.skipUnless(importlib.util.find_spec("kan"), "Install pykan for real symbolic integration")
 class PipelineTests(unittest.TestCase):
     @classmethod
@@ -474,25 +257,6 @@ class PipelineTests(unittest.TestCase):
         error = (flux(x[120:]).sigmoid() - logits[120:, 0].sigmoid()).square().mean()
         self.assertLess(float(error), .003)
         self.assertLess(diagnostics["candidates"][0]["validation_fraction_mse"], .003)
-
-    def test_diversion_kan_and_process_mlp_share_backbone_teacher_and_prior(self):
-        config = replace(self.config, diversion_enabled=True, feature_isolation=True,
-                         selected_models=("kan_pure", "kan_tuned", "kan_complex"), observation_budgets=(3,))
-        result = run_case_study(config, series_by_basin=self.series)
-        self.assertEqual(len(result["equations"]), 2)
-        self.assertEqual(len(result["model_fits"]), 2)
-        for equation, fitted in zip(result["equations"], result["model_fits"]):
-            self.assertEqual(equation["process_backbone"], "capacity_limited_diversion")
-            self.assertEqual(equation["teacher_state_dict"], fitted["state_dict"])
-            self.assertEqual(equation["initial_raw_parameters"], fitted["initial_raw_parameters"])
-            self.assertEqual(len(equation["initial_raw_parameters"]), 5)
-        for row in result["metrics"]:
-            adapted = row["method"] in {"kan_tuned", "kan_complex", "mlp_process_tuned", "mlp_process_complex_tuned"}
-            self.assertEqual(row["local_trainable_parameters"], 5 if adapted else 0)
-            self.assertEqual(len(row["local_parameters"]), 5)
-            self.assertLess(row["max_abs_water_balance_mm"], 1e-3)
-        self.assertTrue(any(r["diversion_mm"] > 0 for r in result["predictions"]))
-        json.dumps(result, allow_nan=False)
 
     def test_real_pykan_pipeline_records_executed_expression_and_budgets(self):
         result = self.result
@@ -547,8 +311,8 @@ class PipelineTests(unittest.TestCase):
         result = run_case_study(replace(self.config, selected_models=COMPARISON_MODELS, observation_budgets=(3,)),
                                 series_by_basin=self.series)
         self.assertEqual({r["method"] for r in result["metrics"]}, set(COMPARISON_MODELS))
-        self.assertEqual(len(result["metrics"]), len(COMPARISON_MODELS))
-        self.assertEqual(len(result["predictions"]), len(COMPARISON_MODELS) * 15)
+        self.assertEqual(len(result["metrics"]), 12)
+        self.assertEqual(len(result["predictions"]), 12 * 15)
         self.assertEqual(len(result["equations"]), 2)
         standard, complex_equation = result["equations"]
         self.assertEqual(standard["logit_expression"], self.result["equations"][0]["logit_expression"])
@@ -561,55 +325,15 @@ class PipelineTests(unittest.TestCase):
         complex_rows = [r for r in result["metrics"] if r["method"] == "kan_complex"]
         self.assertTrue(all(r["local_trainable_parameters"] == 3 for r in complex_rows))
         self.assertTrue(all(r["calibration_first"] == "2001-01-09" for r in complex_rows))
-        self.assertEqual(len(result["model_fits"]), 19)
+        self.assertEqual(len(result["model_fits"]), 9)
         for fitted in result["model_fits"]:
-            if fitted["method"] in {"hbv_source_target", "gr4j_cemaneige_source_target"}:
-                expected = {"target": 0}
-            elif fitted["training_scope"] == "source_then_target":
-                expected = {"target": 3}
-            else:
-                expected = ({"source": 22} if fitted["training_scope"] == "source" else
-                            {"target": 3} if fitted["training_scope"] == "target" else {"source": 22, "target": 3})
+            expected = ({"source": 22} if fitted["training_scope"] == "source" else
+                        {"target": 3} if fitted["training_scope"] == "target" else {"source": 22, "target": 3})
             self.assertEqual(fitted["training_labels"], expected)
             self.assertNotIn("validation", fitted["training_labels"])
         neural_rows = [r for r in result["metrics"] if not r["method"].startswith("kan_")]
         self.assertTrue(all(r["max_abs_water_balance_mm"] is None for r in neural_rows))
         json.dumps(result, allow_nan=False)
-
-    def test_feature_isolation_reuses_each_kan_teacher_without_changing_kan(self):
-        config = replace(self.config, feature_isolation=True, observation_budgets=(3,))
-        with patch("complexity_ensemble.kan_case_study._train_source_teacher",
-                   wraps=_train_source_teacher) as fit:
-            result = run_case_study(config, series_by_basin=self.series)
-        self.assertEqual(fit.call_count, 1)
-        self.assertEqual(result["equations"], self.result["equations"])
-        self.assertEqual([r for r in result["metrics"] if r["method"].startswith("kan_")],
-                         [r for r in self.result["metrics"] if r["budget"] == 3])
-        self.assertEqual(result["model_fits"][0]["state_dict"], result["equations"][0]["teacher_state_dict"])
-        # A complex profile pairs with its own larger teacher, using the same simulator.
-        complex_config = replace(config, selected_models=("kan_pure", "kan_tuned", "kan_complex"))
-        complex_result = run_case_study(complex_config, series_by_basin=self.series)
-        self.assertEqual({r["method"] for r in complex_result["metrics"]},
-                         {"kan_pure", "kan_tuned", "kan_complex", "mlp_process_pure", "mlp_process_tuned",
-                          "mlp_process_complex_pure", "mlp_process_complex_tuned"})
-        self.assertEqual(len(complex_result["model_fits"]), 2)
-        fitted, equation = complex_result["model_fits"][1], complex_result["equations"][1]
-        self.assertEqual(fitted["state_dict"], equation["teacher_state_dict"])
-        self.assertEqual(fitted["initial_raw_parameters"], equation["initial_raw_parameters"])
-        self.assertEqual(fitted["teacher_width"], 24)
-
-    def test_monthly_kan_uses_same_exposed_labels_as_matching_legacy_budget(self):
-        result = run_case_study(replace(self.config, observation_policy="monthly_week"),
-                                series_by_basin=self.series)
-        self.assertEqual(result["equations"], self.result["equations"])
-        # This fixture starts on Jan 9, so Jan 9–14 are the six retained labels.
-        expected = [r for r in self.result["predictions"] if r["budget"] == 6]
-        self.assertEqual([r["predicted_mm_day"] for r in result["predictions"]],
-                         [r["predicted_mm_day"] for r in expected])
-        for row in result["metrics"]:
-            self.assertEqual(row["budget"], 6)
-            self.assertEqual(row["calibration_last"], "2001-01-14" if row["method"] == "kan_tuned" else None)
-        self.assertEqual(len(result["audit"]["target_training_dates"]["target"]), 6)
 
     def test_hidden_target_labels_cannot_change_equation_adaptation_or_predictions(self):
         modified = copy.deepcopy(self.series)

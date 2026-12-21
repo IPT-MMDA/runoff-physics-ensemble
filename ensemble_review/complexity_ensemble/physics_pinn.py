@@ -1,4 +1,4 @@
-"""Discrete-time PINN residuals for the established KAN benchmark equations.
+"""Discrete-time PINN residuals for HBV and GR4J–CemaNeige.
 
 The network predicts boundary states, rather than obtaining states by running
 a simulator. Published daily transition equations constrain those predictions
@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .kan_benchmarks import HBV_PARAMETERS, GR4J_PARAMETERS
+from .hydrology_reference import HBV_PARAMETERS, GR4J_PARAMETERS
 
 
 def hbv_weights(maxbas: torch.Tensor) -> torch.Tensor:

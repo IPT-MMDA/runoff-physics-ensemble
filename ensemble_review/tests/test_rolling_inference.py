@@ -1,4 +1,4 @@
-"""Batched rolling forecasts must match the original serial rollout."""
+"""Batched rolling forecasts must match an issue-time serial rollout."""
 from __future__ import annotations
 from dataclasses import fields, replace
 from datetime import timedelta
@@ -11,34 +11,26 @@ from complexity_ensemble.hydrology import RoutedHydrologyModel
 from complexity_ensemble.hydrology_complexity import TakensDimensionEstimator
 from complexity_ensemble.inference_noise import noisy_test_data
 from complexity_ensemble.ood import MahalanobisOODDetector
-from complexity_ensemble.regional import (
-    HYD_RESPONSES_FEATURES, CAMELS_CH_STATE_FEATURES, PredictionRecord, _predict_with_approach,
-)
+from complexity_ensemble.regional import PredictionRecord, _predict_with_approach
 from test_inference_noise import setup
 
 
-# Frozen pre-batching implementation: an independent reference for history,
-# issue boundaries, routing, diagnostics, and record order.
+# Independent reference for history, issue boundaries, routing and record order.
 def serial_predictions(
     model: RoutedHydrologyModel, data: RegionalHydrologyData,
     config: RegionalExperimentConfig, seed: int, device: torch.device,
     *, stacking_weight: float | None, ood_detector: MahalanobisOODDetector | None,
     complexity_estimates: list[torch.Tensor] | None = None,
 ) -> list[PredictionRecord]:
-    """Forecast non-overlapping blocks, replacing future observed flow with predictions.
-
-    Future meteorological covariates are historical observations, so this is a
-    perfect-weather hindcast rather than an operational weather forecast.
-    """
+    """Forecast each block using the observations available at its issue date."""
     result: list[PredictionRecord] = []
     q_index = data.feature_names.index("previous_discharge")
     scale = float(data.discharge_scale)
     mean = float(data.feature_mean[q_index])
     std = float(data.feature_scale[q_index])
     horizon = config.forecast.horizon_days
-    water_states = set(HYD_RESPONSES_FEATURES) | set(CAMELS_CH_STATE_FEATURES)
-    state_indices = [i for i, name in enumerate(data.feature_names)
-                     if name in water_states or name.removesuffix("_available") in water_states]
+    held_indices = [i for i, name in enumerate(data.feature_names)
+                    if name not in {"previous_discharge", "day_sin", "day_cos"}]
     estimator = getattr(model, "complexity_estimator", None)
     if config.strategy.approach not in {"soft_routing", "hard_routing", "distillation"}:
         estimator = None
@@ -55,10 +47,8 @@ def serial_predictions(
             for offset in range(0, len(segment), horizon):
                 block = segment[offset:offset + horizon]
                 issue_date = data.test.target_dates[block[0]] - timedelta(days=1)
-                # Water-state observations after issue time are unknown. Persist
-                # the issue-day state (and its mask) throughout this forecast.
-                issue_states = data.test.inputs[block[0], -1, state_indices].to(device)
-                issue_physical_states = data.test.physical_inputs[block[0], -1, state_indices].to(device)
+                issue_observations = data.test.inputs[block[0], -1, held_indices].to(device)
+                issue_physical = data.test.physical_inputs[block[0], -1, held_indices].to(device)
                 predicted_flow: dict[date, float] = {}
                 for lead, index in enumerate(block, 1):
                     day = data.test.target_dates[index]
@@ -68,15 +58,18 @@ def serial_predictions(
                     if estimator is not None:
                         assert data.test.routing_inputs is not None
                         history = data.test.routing_inputs[index:index + 1].to(device).clone()
+                        issue_history = data.test.routing_inputs[block[0], -1, held_indices].to(device)
                         for history_index in range(history.shape[1]):
                             history_date = day - timedelta(days=history.shape[1] - history_index)
+                            if history_date > issue_date:
+                                history[0, history_index, held_indices] = issue_history
                             if history_date in predicted_flow:
                                 history[0, history_index, q_index] = (predicted_flow[history_date] - mean) / std
                     for sequence_index in range(normalized.shape[1]):
                         input_date = day - timedelta(days=normalized.shape[1] - sequence_index)
-                        if input_date > issue_date and state_indices:
-                            normalized[0, sequence_index, state_indices] = issue_states
-                            physical[0, sequence_index, state_indices] = issue_physical_states
+                        if input_date > issue_date:
+                            normalized[0, sequence_index, held_indices] = issue_observations
+                            physical[0, sequence_index, held_indices] = issue_physical
                         if input_date in predicted_flow:
                             value = predicted_flow[input_date]
                             physical[0, sequence_index, q_index] = value
@@ -167,7 +160,7 @@ def assert_same_records(actual, expected, *, rtol=2e-5, atol=2e-6):
                                     "soft_routing", "hard_routing", "distillation", "learned_gate"])
 @pytest.mark.parametrize("noise", [0., .2])
 @torch.no_grad()
-def test_batched_forecasts_match_frozen_serial_reference(approach, noise):
+def test_batched_forecasts_match_serial_reference(approach, noise):
     config, data, model, detector = fixture(approach)
     data = noisy_test_data(data, noise, 3)
     before = data.test.inputs.clone(), data.test.physical_inputs.clone(), data.test.routing_inputs.clone()
@@ -193,6 +186,36 @@ def test_batched_routing_history_and_physics_match_serial(physics):
                                                complexity_estimates=scores, **kwargs)
     assert_same_records(actual, expected)
     torch.testing.assert_close(torch.cat(scores), torch.cat(expected_scores), rtol=2e-5, atol=2e-6)
+
+
+@torch.no_grad()
+def test_post_issue_observations_do_not_change_predictions_or_routes(monkeypatch):
+    config, data, model, _ = fixture("hard_routing", "mlp", estimator=True, horizon=3)
+    monkeypatch.setattr(model.complexity_estimator, "estimate", lambda history: history[:, -1, :1])
+    block = regional._rolling_issue_blocks(data.test, data.target_basins, 3)[0]
+    assert len(block) == 3
+    precipitation = data.feature_names.index("precipitation")
+    discharge = data.feature_names.index("previous_discharge")
+    changed = {}
+    for name in ("inputs", "physical_inputs", "routing_inputs"):
+        values = getattr(data.test, name).clone()
+        for lead, index in enumerate(block[1:], 1):
+            values[index, -lead:, [precipitation, discharge]] += 100
+        changed[name] = values
+
+    def predict(split):
+        scores = []
+        rows = regional._rolling_test_predictions(
+            model, replace(data, test=split), config, 0, torch.device("cpu"),
+            stacking_weight=None, ood_detector=None, compute_physics=False,
+            complexity_estimates=scores,
+        )
+        return rows[:3], torch.cat(scores)[:3]
+
+    expected, expected_scores = predict(data.test)
+    actual, actual_scores = predict(replace(data.test, **changed))
+    assert_same_records(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_scores, expected_scores, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("architecture", ["mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba", "lstm"])

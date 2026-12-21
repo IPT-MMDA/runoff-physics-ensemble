@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date
+from io import BytesIO
 import json
 import time
 from urllib.error import HTTPError, URLError
@@ -21,8 +22,8 @@ class RemoteExecutor:
         self.base_url = base_url.rstrip("/") + "/api/v1"
         self.dataset_id, self.token = dataset_id, token
 
-    def request(self, method, path, payload=None, *, key=None):
-        headers = {"Accept": "application/json"}
+    def request(self, method, path, payload=None, *, key=None, binary=False):
+        headers = {"Accept": "application/octet-stream" if binary else "application/json"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         if key:
@@ -34,7 +35,7 @@ class RemoteExecutor:
         request = Request(self.base_url + path, body, headers, method=method)
         try:
             with urlopen(request, timeout=120) as response:
-                return json.load(response)
+                return response.read() if binary else json.load(response)
         except HTTPError as exc:
             try:
                 message = json.load(exc).get("message", exc.reason)
@@ -108,13 +109,19 @@ class RemoteExecutor:
         resolved = run["config"] | {"data_root": str(config.data_root),
                                      "api_run_id": run_id, "dataset_id": self.dataset_id,
                                      "requested_config": run.get("requested_config")}
+        checkpoints = {}
+        if resolved.get("checkpoint_seeds"):
+            import torch
+            for seed in resolved["checkpoint_seeds"]:
+                content = self.request("GET", f"/runs/{run_id}/artifacts/checkpoint_seed_{seed}", binary=True)
+                checkpoints[seed] = torch.load(BytesIO(content), map_location="cpu", weights_only=True)
         return ExperimentResult(rows, run["aggregate_metrics"], run["per_basin_metrics"],
                                 run["routing_diagnostics"], run["loss_traces"], run["extreme_events"],
                                 run["failures"], resolved, run["parameter_count"], run["runtime_seconds"],
                                 run["cancelled"], forecast_metrics=run["forecast_metrics"],
                                 drought_details=run.get("drought_details", {}),
                                 inference_noise_evaluation=report,
-                                inference_noise_predictions=noise_predictions)
+                                inference_noise_predictions=noise_predictions, checkpoints=checkpoints)
 
     def episodes(self, result, basin, event_days, limit):
         run_id = result.resolved_config["api_run_id"]

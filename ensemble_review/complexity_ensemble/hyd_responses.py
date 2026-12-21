@@ -23,6 +23,16 @@ HYD_RESPONSES_SOURCES = {
 }
 HYD_RESPONSES_FEATURES = tuple(HYD_RESPONSES_SOURCES)
 DEFAULT_HYD_RESPONSES_FEATURES = HYD_RESPONSES_FEATURES[:5]
+_PHYSICAL_COLUMNS = frozenset((
+    "basinshapeindex_mincircle", "basinshapeindex_arealength", "drainage_density",
+    "SOILDEPTH_shallow", "SOILDEPTH_medium", "SOILDEPTH_deep", "SOILDEPTH_very_deep",
+    "PERMEABILITY_inhibited", "PERMEABILITY_weakly_inhibited", "PERMEABILITY_normal",
+    "PERMEABILITY_excessively", "ROCKGROUP_loose_rock", "ROCKGROUP_sedimentary_rock",
+    "ROCKGROUP_crystalline_rock", "AQUIFER_groundwater_in_hard_rock",
+    "AQUIFER_groundwater_in_loose_rock", "GENESE_biogenic_sedimentary_rock",
+    "GENESE_clastic_sedimentary_rock", "GENESE_quarternary_unconsolidated_rock",
+    "GENESE_magmatic_rock", "GENESE_metamorphic_rock",
+))
 
 
 def _identifier(value: str) -> str:
@@ -131,5 +141,5 @@ class HYDResponses:
             for row in csv.DictReader(source, delimiter=";"):
                 basin = _identifier(row["catchmentnr"])
                 result[basin] = {f"hyd_{name}": value for name, raw in row.items()
-                                 if name != "catchmentnr" and (value := _number(raw)) is not None}
+                                 if name in _PHYSICAL_COLUMNS and (value := _number(raw)) is not None}
         return result

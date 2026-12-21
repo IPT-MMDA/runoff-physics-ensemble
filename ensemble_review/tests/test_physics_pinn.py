@@ -8,7 +8,7 @@ import torch
 
 from complexity_ensemble.hydrology import RoutedHydrologyModel
 from complexity_ensemble.hydrology_data import HydrologySeries
-from complexity_ensemble.kan_benchmarks import HBV_PARAMETERS, GR4J_PARAMETERS, simulate_hbv, simulate_gr4j
+from complexity_ensemble.hydrology_reference import HBV_PARAMETERS, GR4J_PARAMETERS, simulate_hbv, simulate_gr4j
 from complexity_ensemble.physics_pinn import HydrologyStatePINN, hbv_step, gr4j_step
 from complexity_ensemble.regional import (
     BasinCatalogRecord, BasinScopeConfig, CAMELSCHCatalog, DateRange, DateSplitConfig,

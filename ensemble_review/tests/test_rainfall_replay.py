@@ -63,15 +63,21 @@ def test_teaching_bucket_conserves_water_and_caps_evaporation():
 
 def test_rolling_handoff_uses_previous_prediction_for_feedback():
     days = tuple(date(2020, 1, 1) + timedelta(days=i) for i in range(50))
+    weather = torch.tensor([[2.0, 5.0, 1.0]] * 50)
+    weather[30:] = torch.tensor([300.0, 50.0, 100.0])
     series = HydrologySeries(
-        days, torch.ones(50), torch.tensor([[2.0, 5.0, 1.0]] * 50),
+        days, torch.ones(50), weather,
         ("precipitation", "temperature", "pet"), "A", "Switzerland",
     )
     rows = [SimpleNamespace(
         basin_id="A", target_date=day, predicted_mm_day=float(i + 2),
         seed=0, issue_date=days[29], lead_day=i + 1,
     ) for i, day in enumerate(days[30:44])]
-    replay = make_replay(series, rows, days[30], forecast_mode="rolling")
+    replay = make_replay(series, rows, days[30], context_days=2, forecast_mode="rolling")
     assert forecast_snapshot(replay, 1)["previous_flow"] == pytest.approx(1.0)
     assert forecast_snapshot(replay, 2)["previous_flow"] == pytest.approx(2.0)
     assert "Predicted feedback" in replay_figures(replay, 2)[3]
+    assert forecast_snapshot(replay, 4)["rain_total"] == 4.
+    assert forecast_snapshot(replay, 4)["pet_total"] == 2.
+    assert forecast_snapshot(replay, 4)["temperature_mean"] == 5.
+    assert replay.precipitation[-1] == 300.

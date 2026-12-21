@@ -8,7 +8,7 @@
   "validation_end": "2010-07-31",
   "test_start": "2010-08-01",
   "test_end": "2010-08-31",
-  "observation_policy": "monthly_week",
+  "observation_budgets": [30, 90, 180],
   "seeds": [0],
   "warmup_days": 90,
   "minimum_source_days": 180,

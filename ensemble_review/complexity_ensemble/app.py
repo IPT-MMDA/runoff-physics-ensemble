@@ -890,8 +890,7 @@ def build_app(
             ], value="one_day", label="Forecast setup")
             horizon_days=gr.Number(7, precision=0, label="Rolling forecast horizon (days)")
             gr.Markdown("Rolling forecasts replace future observed discharge with the model's own predictions. "
-                        "They use historical weather observations for future days, so they are perfect-weather "
-                        "hindcasts rather than operational forecasts.")
+                        "Weather and other observed predictors are held at their issue-day values.")
         with gr.Tab("Impact scenario"):
             gr.Markdown(
                 "## Paved-area runoff and retention\n"

@@ -7,13 +7,13 @@ import torch
 
 from complexity_ensemble.app import BasinMapComponent, DEFAULT_BASINS, _config_from_ui_values
 from complexity_ensemble.camels_ch_chem import CAMELSCHChemPressures
-from complexity_ensemble.hydrology_data import HydrologySeries
+from complexity_ensemble.hydrology_data import HydrologySeries, load_camels_ch
 from complexity_ensemble.estreams import EStreamsVegetationSnow
 from complexity_ensemble.regional import (
     BasinCatalogRecord, BasinScopeConfig, CAMELSCHCatalog, CancellationToken,
     DateRange, DateSplitConfig, ExtremeEventConfig, HyperparameterConfig,
     ModelArchitectureConfig, PhysicsModelConfig, RegionalExperimentConfig, TrainingStrategyConfig,
-    make_regional_hydrology_data, run_regional_experiment,
+    make_regional_hydrology_data, prepare_regional_data, run_regional_experiment,
 )
 
 
@@ -577,6 +577,42 @@ def test_catalog_loads_catchment_areas_with_accented_metadata(tmp_path, encoding
     assert catalog.get("2063").name == "Murgenthal"
 
 
+def test_static_attributes_require_an_approved_source_and_column(tmp_path):
+    for kind, prefix in (("observation_based", "obs"), ("simulation_based", "sim")):
+        directory = tmp_path / "timeseries" / kind
+        directory.mkdir(parents=True)
+        (directory / f"CAMELS_CH_{prefix}_based_2011.csv").touch()
+    attributes = tmp_path / "static_attributes"
+    simulated = attributes / "simulation_based"
+    simulated.mkdir(parents=True)
+    (attributes / "CAMELS_CH_topographic_attributes.csv").write_text(
+        "gauge_id,area,elev_mean,Q95,reservoir_cap\n2011,42,1100,8,900\n")
+    (attributes / "CAMELS_CH_hydrology_attributes_obs.csv").write_text(
+        "gauge_id,Q5,Q95,sign_end_date,area\n2011,1,9,2020-09-30,900\n")
+    (simulated / "CAMELS_CH_hydrology_attributes_sim.csv").write_text(
+        "gauge_id,Q5,Q95,sign_end_date\n2011,2,10,2020-09-30\n")
+    (attributes / "CAMELS_CH_climate_attributes_obs.csv").write_text(
+        "gauge_id,ind_end_date,p_mean\n2011,2020-09-30,6\n")
+    (attributes / "unreviewed.csv").write_text(
+        "gauge_id,slope_mean,new_flow_proxy\n2011,14,20\n")
+    catalog = CAMELSCHCatalog(tmp_path)
+    assert catalog.get("2011").static_attributes == {"area": 42., "elev_mean": 1100.}
+
+    # An already constructed catalog must also pass the model-input check.
+    record = BasinCatalogRecord("2011", static_attributes={"area": 42., "Q95": 9., "p_mean": 6.})
+    catalog = CAMELSCHCatalog(tmp_path, [record])
+    config = RegionalExperimentConfig(
+        tmp_path, BasinScopeConfig(("2011",), "targets_only"), _dates(),
+        hyperparameters=HyperparameterConfig(sequence_length=7),
+    )
+    for audit_only in (False, True):
+        _, data, _, provenance = prepare_regional_data(
+            config, catalog=catalog, series_by_basin={"2011": _series("2011")}, audit_only=audit_only,
+        )
+        assert data.static_feature_names == ("area",)
+        assert provenance["training_static_attributes"] == {"2011": {"area": 42.}}
+
+
 def test_regional_catalog_does_not_require_optional_annual_landcover(tmp_path):
     observed = tmp_path / "timeseries" / "observation_based"
     simulated = tmp_path / "timeseries" / "simulation_based"
@@ -597,6 +633,9 @@ def test_regional_catalog_does_not_require_optional_annual_landcover(tmp_path):
     series = catalog.load_series("4009", date(2001, 1, 1), date(2001, 1, 5))
     assert len(series.dates) == 5
     assert series.forcing_names == ("precipitation", "temperature", "pet")
+    assert load_camels_ch(tmp_path, "4009", start="2001-01-01", end="2001-01-05").forcing_names == series.forcing_names
+    with pytest.raises(ValueError, match="interpolated annual land cover"):
+        load_camels_ch(tmp_path, "4009", include_landcover=True)
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS is unavailable")

@@ -120,10 +120,13 @@ class RunRepository:
                  "inference_noise_predictions": "inference_noise_predictions.csv",
                  "drought_metrics": "drought_metrics.csv", "drought_days": "drought_days.csv",
                  "drought_events": "drought_events.csv", "benchmark_manifest": "benchmark_manifest.json", "flood_metrics": "flood_metrics.csv"}
-        if name not in names:
+        filename = names.get(name)
+        if filename is None and re.fullmatch(r"checkpoint_seed_-?[0-9]+", name):
+            filename = f"{name}.pt"
+        if filename is None:
             raise KeyError("artifact not found")
         folder = self.get(run_id).path.resolve()
-        path = (folder / names[name]).resolve()
+        path = (folder / filename).resolve()
         if path.parent != folder or not path.is_file():
             raise KeyError("artifact not found")
         return path
@@ -241,13 +244,17 @@ def prepare_replay(result, catalog, basin, episode, *, event_days=14, executor=N
     cfg = result.resolved_config
     context = int(cfg.get("hyperparameters", {}).get("sequence_length", 30))
     first = date.fromisoformat(str(episode))
-    series = catalog.load_series(basin, first - timedelta(days=context),
+    forecast = cfg.get("forecast", {})
+    persist_observations = cfg.get("rolling_observations") == "issue_day_persistence"
+    lookback = max(context, int(forecast.get("horizon_days", 1))) if persist_observations else context
+    series = catalog.load_series(basin, first - timedelta(days=lookback),
                                  first + timedelta(days=event_days - 1))
     extras = tuple(name for name in cfg.get("feature_names", ()) if name not in {
         "precipitation", "temperature", "pet", "previous_discharge", "day_sin", "day_cos"})
     return make_replay(series, rows, first, context_days=context, event_days=event_days,
                        extra_features=extras, static_feature_count=len(cfg.get("static_feature_names", ())),
-                       forecast_mode=cfg.get("forecast", {}).get("mode", "one_day"))
+                       forecast_mode=forecast.get("mode", "one_day"),
+                       persist_observations=persist_observations)
 
 
 def evaluate_scenario(result, catalog, basin, setup, *, executor=None):

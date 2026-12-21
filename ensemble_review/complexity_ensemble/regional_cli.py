@@ -87,6 +87,8 @@ def main() -> None:
     if args.save_results and not result.cancelled:
         saved = save_run(result, args.results_dir)
         print(f"saved run {saved.run_id} to {saved.path}")
+        for path in sorted(saved.path.glob("checkpoint_seed_*.pt")):
+            print(f"saved checkpoint {path}")
     else:
         print("result was not persisted (--save-results false)")
 

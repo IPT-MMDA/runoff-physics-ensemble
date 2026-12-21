@@ -350,7 +350,6 @@ def _load_period(
             basin,
             start=period.start,
             end=period.end,
-            include_landcover=not args.without_landcover,
         )
     if args.csv_template is not None:
         path = Path(str(args.csv_template).format(basin=basin))
@@ -385,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start", default="2000-01-01")
     parser.add_argument("--end", default="2020-12-31")
     parser.add_argument("--period", action="append", type=_parse_period)
-    parser.add_argument("--without-landcover", action="store_true")
+    parser.add_argument("--without-landcover", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--sequence-length", type=int, default=30)
     parser.add_argument("--simple", choices=("rbf", "fourier"), default="rbf")
     parser.add_argument("--complex", choices=("mlp", "pinnmamba", "mamba", "mamba2", "mamba3", "lightmamba"), default="mlp")
